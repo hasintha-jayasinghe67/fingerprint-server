@@ -1,0 +1,1589 @@
+import dotenv from "dotenv";
+dotenv.config();
+import express from "express";
+import { createClient } from "@supabase/supabase-js";
+const app = express();
+const PORT = 8088;
+// ---------------------------------------------------------
+// Supabase Client
+// ---------------------------------------------------------
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!supabaseUrl || !supabaseKey) {
+    console.error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY environment variables");
+    process.exit(1);
+}
+const supabase = createClient(supabaseUrl, supabaseKey);
+// ---------------------------------------------------------
+// Middleware
+// ---------------------------------------------------------
+app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
+// Text body parser applied ONLY to ZKTeco ADMS routes.
+// Must come after express.json() so that JSON requests
+// (e.g. from the Next.js frontend) are not consumed as text.
+const admsTextParser = express.text({ type: "*/*" });
+app.use("/iclock", admsTextParser);
+// ---------------------------------------------------------
+// CORS – allow the Next.js frontend to call our REST API
+// ---------------------------------------------------------
+app.use((req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") {
+        res.sendStatus(204);
+        return;
+    }
+    next();
+});
+// ---------------------------------------------------------
+// In-memory storage
+// ---------------------------------------------------------
+/**
+ * Users indexed by their PIN.
+ *
+ * Example:
+ *
+ * users.get("1001")
+ *
+ * {
+ *     PIN: "1001",
+ *     Name: "John Smith",
+ *     Pri: "0",
+ *     Card: "",
+ *     ...
+ * }
+ */
+const users = new Map();
+/**
+ * Devices that have contacted this server.
+ */
+const devices = new Map();
+/**
+ * Commands waiting to be sent to devices.
+ */
+const commandQueues = new Map();
+/**
+ * Auto-incrementing command ID counter.
+ * ZKTeco devices require simple integer IDs.
+ */
+let commandIdCounter = 0;
+/**
+ * Auto-incrementing short-message (SMS) ID.
+ * The ZKTeco PUSH SDK uses UID as the *message* ID, not a user ID.
+ */
+let smsIdCounter = 0;
+/**
+ * Results the devices reported back for queued commands
+ * (POST /iclock/devicecmd). Kept so we can verify that a command
+ * was actually accepted (Return=0) instead of silently dropped.
+ */
+const deviceCommandResults = [];
+/**
+ * Attendance log entries for REST API consumption (in-memory cache).
+ */
+const attendanceLog = [];
+// ---------------------------------------------------------
+// Supabase helpers
+// ---------------------------------------------------------
+// Auto-increment PIN: find max existing PIN and increment
+async function nextPin() {
+    // PINs to skip: 2 is used by an existing on-device user
+    const SKIP_PINS = new Set([2]);
+    const { data, error } = await supabase
+        .from("prefects")
+        .select("pin")
+        .order("pin", { ascending: false })
+        .limit(1)
+        .single();
+    let next = 0;
+    if (data && !error) {
+        next = Number(data.pin) + 1;
+    }
+    else {
+        next = 1;
+    }
+    while (SKIP_PINS.has(next))
+        next++;
+    return String(next);
+}
+// ---------------------------------------------------------
+// Utility functions
+// ---------------------------------------------------------
+function parseKeyValueFields(line) {
+    const result = {};
+    const fields = line
+        .trim()
+        .split("\t")
+        .filter(Boolean);
+    for (const field of fields) {
+        const separator = field.indexOf("=");
+        if (separator === -1) {
+            continue;
+        }
+        const key = field.substring(0, separator).trim();
+        const value = field.substring(separator + 1).trim();
+        result[key] = value;
+    }
+    return result;
+}
+// ---------------------------------------------------------
+// Sign-in slot helpers
+// ---------------------------------------------------------
+/**
+ * The three daily sign-in slots:
+ *   morning – any scan before 11:00 (target time is configurable)
+ *   11:15   – anyone who scans at/past 11:00 falls under the 11:15 sign-in
+ *   1:30    – anyone who scans at/past 1:20pm (13:20) falls under the 1:30 sign-in
+ *
+ * Times are zero-padded 'HH:MM:SS' strings from the device (Sri Lanka time),
+ * so plain lexicographic comparison is correct.
+ */
+const SECOND_SLOT_AT = "11:00:00";
+const THIRD_SLOT_AT = "13:20:00";
+function classifySignInSlot(time) {
+    const t = String(time || "00:00:00");
+    if (t >= THIRD_SLOT_AT)
+        return "third";
+    if (t >= SECOND_SLOT_AT)
+        return "second";
+    return "morning";
+}
+function morningThreshold(morningSigninTime) {
+    const t = String(morningSigninTime || "07:30").trim();
+    // "07:30" -> "07:30:00"
+    return t.length === 5 ? `${t}:00` : t;
+}
+// ---------------------------------------------------------
+// Settings helpers
+// ---------------------------------------------------------
+async function getSetting(key) {
+    const { data } = await supabase
+        .from("settings")
+        .select("value")
+        .eq("key", key)
+        .maybeSingle();
+    return data?.value ?? null;
+}
+// ---------------------------------------------------------
+// Device registration / handshake
+// ---------------------------------------------------------
+/**
+ * Remember (or refresh) a device that contacted us.
+ *
+ * The device only sends its full handshake (GET /iclock/cdata?options=all)
+ * when it boots, so a server restart would otherwise leave the device
+ * "unknown" until the next reboot. The device polls /iclock/getrequest
+ * every few seconds, so we also register it there.
+ */
+function registerDevice(req, sn) {
+    if (!sn)
+        return;
+    devices.set(sn, {
+        serialNumber: sn,
+        lastSeen: new Date(),
+        ip: req.ip
+    });
+}
+app.all("/iclock/cdata", async (req, res) => {
+    const sn = String(req.query.SN || "");
+    const table = String(req.query.table || "");
+    console.log("\n========================================");
+    console.log("ZKTECO REQUEST");
+    console.log("========================================");
+    console.log("Method :", req.method);
+    console.log("Device :", sn);
+    console.log("Table  :", table);
+    console.log("URL    :", req.originalUrl);
+    console.log("IP     :", req.ip);
+    registerDevice(req, sn);
+    // -----------------------------------------------------
+    // Device time sync
+    //
+    // The device asks for the correct time with
+    //   GET /iclock/cdata?SN=...&type=time
+    // whenever it (re)connects and then periodically at the
+    // SyncTime interval we advertise in the options handshake.
+    // The answer must be Time=<YYYY-MM-DDThh:mm:ss><±hh:mm>.
+    //
+    // Without this the K40 Pro never gets a time reference and
+    // drifts; we measured its RTC sitting at UTC+05:00 (30 minutes
+    // behind Sri Lanka's UTC+05:30), which made every punch and
+    // every scheduled message window 30 minutes early.
+    // -----------------------------------------------------
+    if (String(req.query.type || "").toLowerCase() === "time") {
+        console.log("Type   : Device time sync request");
+        // Sri Lankan wall-clock time with its +05:30 offset.
+        const sl = new Date(Date.now() + 5.5 * 3600000);
+        const slTime = sl.toISOString().replace("T", " ").substring(0, 19);
+        const timeResponse = `Time=${slTime.replace(" ", "T")}+05:30`;
+        console.log("Time response:", timeResponse);
+        res.type("text/plain");
+        res.send(timeResponse);
+        return;
+    }
+    // -----------------------------------------------------
+    // Initial handshake
+    // -----------------------------------------------------
+    if (!table) {
+        console.log("Type   : Device handshake / information");
+        console.log("Body:");
+        console.log(req.body);
+        /**
+         * This response tells the device that the ADMS server
+         * is alive and provides configuration information.
+         *
+         * SyncTime (seconds) tells the device how often to re-request
+         * the time via the type=time endpoint above, so its clock is
+         * kept in sync with Sri Lankan time.
+         */
+        res.type("text/plain");
+        res.send(`GET OPTION FROM: ${sn}
+STAMP=9999
+ATTLOGSTAMP=9999
+OPERLOGStamp=9999
+ATTPHOTOStamp=9999
+ErrorDelay=30
+Delay=10
+TransTimes=00:00;23:59
+TransInterval=1
+TransFlag=TransData AttLog\tOpLog\tEnrollUser\tChgUser\tEnrollFP\tChgFP\tFPImag
+Realtime=1
+SyncTime=300
+Encrypt=None
+0`);
+        console.log("Handshake response sent.");
+        return;
+    }
+    // -----------------------------------------------------
+    // ATTLOG
+    // -----------------------------------------------------
+    if (table.toUpperCase() === "ATTLOG") {
+        await handleAttendance(req, res, sn);
+        return;
+    }
+    // -----------------------------------------------------
+    // USERINFO
+    // -----------------------------------------------------
+    if (table.toUpperCase() === "USERINFO") {
+        handleUserInfo(req, res, sn);
+        return;
+    }
+    // -----------------------------------------------------
+    // OPERLOG
+    // -----------------------------------------------------
+    if (table.toUpperCase() === "OPERLOG") {
+        handleOperationLog(req, res, sn);
+        return;
+    }
+    console.log("Unknown table:", table);
+    console.log("Body:", req.body);
+    res.type("text/plain");
+    res.send("OK: 0");
+});
+// ---------------------------------------------------------
+// ATTLOG handler
+// ---------------------------------------------------------
+async function handleAttendance(req, res, deviceSN) {
+    const body = String(req.body || "");
+    console.log("\n----------------------------------------");
+    console.log("ATTENDANCE EVENT");
+    console.log("----------------------------------------");
+    console.log("Raw data:");
+    console.log(body);
+    const lines = body
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+    let processed = 0;
+    for (const line of lines) {
+        /**
+         * Typical ADMS ATTLOG:
+         *
+         * PIN
+         * Timestamp
+         * Status
+         * VerifyMode
+         * WorkCode
+         * Reserved
+         * Reserved
+         *
+         * Example:
+         *
+         * 1001  2026-08-30 08:31:42  0  1
+         */
+        const fields = line.split("\t");
+        if (fields.length < 2) {
+            console.log("Invalid ATTLOG line:", line);
+            continue;
+        }
+        const pin = fields[0].trim();
+        const timestamp = fields[1]?.trim() || "";
+        const status = fields[2]?.trim() || "";
+        const verifyMode = fields[3]?.trim() || "";
+        const workCode = fields[4]?.trim() || "";
+        const event = {
+            PIN: pin,
+            timestamp,
+            status,
+            verifyMode,
+            workCode,
+            deviceSN
+        };
+        processed++;
+        console.log("\n========================================");
+        console.log("FINGERPRINT / ATTENDANCE DETECTED");
+        console.log("========================================");
+        console.log("Device SN :", deviceSN);
+        console.log("User PIN  :", pin);
+        console.log("Timestamp :", timestamp);
+        console.log("Status    :", status);
+        console.log("Verify    :", getVerificationMethod(verifyMode));
+        console.log("Work Code :", workCode || "(none)");
+        attendanceLog.push(event);
+        // -------------------------------------------------
+        // Persist to database
+        // -------------------------------------------------
+        const user = users.get(pin);
+        // Try: in-memory cache first, then prefects table, then null
+        let name = user?.Name || null;
+        if (!name) {
+            const { data: prefectRow } = await supabase
+                .from("prefects")
+                .select("name")
+                .eq("pin", pin)
+                .single();
+            name = prefectRow?.name || null;
+        }
+        const sriLankanTime = getSriLankanTimeString();
+        const datePart = sriLankanTime.split(" ")[0] || "";
+        const timePart = sriLankanTime.split(" ")[1] || "";
+        const { error: insertError } = await supabase
+            .from("attendance_records")
+            .insert({
+            pin,
+            name,
+            timestamp: sriLankanTime,
+            date: datePart,
+            time: timePart,
+            status,
+            verify_mode: verifyMode,
+            device_sn: deviceSN
+        });
+        if (insertError) {
+            console.error("Failed to insert attendance record:", insertError.message);
+        }
+        // -------------------------------------------------
+        // Find user information
+        // -------------------------------------------------
+        if (user) {
+            console.log("\nUSER INFORMATION");
+            console.log("----------------------------------------");
+            printUser(user);
+        }
+        else {
+            console.log("\nUSER INFORMATION");
+            console.log("----------------------------------------");
+            console.log("User is not currently cached.");
+            console.log(`Requesting USERINFO for PIN ${pin} from device...`);
+            queueCommand(deviceSN, `DATA QUERY USERINFO PIN=${pin}`);
+        }
+        console.log("\n========================================\n");
+    }
+    res.type("text/plain");
+    res.send(`OK: ${processed}`);
+}
+// ---------------------------------------------------------
+// USERINFO handler
+// ---------------------------------------------------------
+function handleUserInfo(req, res, deviceSN) {
+    const body = String(req.body || "");
+    console.log("\n----------------------------------------");
+    console.log("USERINFO RECEIVED");
+    console.log("----------------------------------------");
+    console.log("Device:", deviceSN);
+    const lines = body
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+    let processed = 0;
+    for (const line of lines) {
+        const user = parseUserInfo(line);
+        if (!user.PIN) {
+            console.log("USERINFO without PIN:");
+            console.log(line);
+            continue;
+        }
+        users.set(user.PIN, user);
+        processed++;
+        console.log("\nUser stored:");
+        printUser(user);
+    }
+    res.type("text/plain");
+    res.send(`OK: ${processed}`);
+}
+// ---------------------------------------------------------
+// Parse USERINFO
+// ---------------------------------------------------------
+function parseUserInfo(line) {
+    /**
+     * Example:
+     *
+     * PIN=1001
+     * Name=John Smith
+     * Pri=0
+     * Passwd=
+     * Card=
+     * Grp=1
+     * TZ=0000000100000000
+     * Verify=0
+     * ViceCard=
+     */
+    const fields = parseKeyValueFields(line);
+    return fields;
+}
+// ---------------------------------------------------------
+// OPERLOG handler
+// ---------------------------------------------------------
+async function handleOperationLog(req, res, deviceSN) {
+    const body = String(req.body || "");
+    console.log("\n----------------------------------------");
+    console.log("OPERATION LOG");
+    console.log("----------------------------------------");
+    console.log(body);
+    const lines = body
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+    let processed = 0;
+    for (const line of lines) {
+        /**
+         * Some ZKTeco devices send:
+         *
+         * USER PIN=1001 Name=John Smith ...
+         *
+         * or:
+         *
+         * FP PIN=1001 FID=0 Size=...
+         */
+        if (line.startsWith("USER ")) {
+            const userData = line.substring(5).trim();
+            const user = parseUserInfo(userData);
+            if (user.PIN) {
+                users.set(user.PIN, user);
+                console.log("\nUser updated from OPERLOG:");
+                printUser(user);
+            }
+            processed++;
+        }
+        else if (line.startsWith("FP ")) {
+            const fingerprintData = parseKeyValueFields(line.substring(3).trim());
+            console.log("\nFingerprint template event:");
+            console.log("PIN :", fingerprintData.PIN);
+            console.log("FID :", fingerprintData.FID);
+            console.log("Size:", fingerprintData.Size);
+            console.log("Valid:", fingerprintData.Valid);
+            /**
+             * IMPORTANT:
+             *
+             * We intentionally do NOT print TMP.
+             *
+             * TMP contains the actual biometric fingerprint
+             * template and should not be dumped into logs.
+             */
+            console.log("Fingerprint template received:", fingerprintData.TMP ? "YES" : "NO");
+            // Mark the prefect as registered now that the device confirmed
+            // a fingerprint template was actually stored.
+            if (fingerprintData.PIN) {
+                const { error: updateErr } = await supabase
+                    .from("prefects")
+                    .update({ registered: true })
+                    .eq("pin", fingerprintData.PIN);
+                if (updateErr) {
+                    console.error("Failed to mark prefect as registered:", updateErr);
+                }
+                else {
+                    console.log(`Prefect with PIN ${fingerprintData.PIN} marked as registered`);
+                }
+            }
+            processed++;
+        }
+    }
+    res.type("text/plain");
+    res.send(`OK: ${processed}`);
+}
+// ---------------------------------------------------------
+// Print user information
+// ---------------------------------------------------------
+function printUser(user) {
+    console.log("PIN       :", user.PIN);
+    console.log("Name      :", user.Name || "(none)");
+    console.log("Privilege :", user.Pri ?? user.Privilege ?? "(none)");
+    console.log("Password  :", user.Passwd || "(none)");
+    console.log("Card      :", user.Card || "(none)");
+    console.log("Group     :", user.Grp || "(none)");
+    console.log("Timezone  :", user.TZ || "(none)");
+    console.log("Verify    :", user.Verify || "(none)");
+    console.log("Vice Card :", user.ViceCard || "(none)");
+    // Print any additional fields that the device sends.
+    const knownFields = new Set([
+        "PIN",
+        "Name",
+        "Pri",
+        "Privilege",
+        "Passwd",
+        "Card",
+        "Grp",
+        "TZ",
+        "Verify",
+        "ViceCard"
+    ]);
+    const additionalFields = Object.entries(user)
+        .filter(([key]) => !knownFields.has(key));
+    if (additionalFields.length > 0) {
+        console.log("\nAdditional fields:");
+        for (const [key, value] of additionalFields) {
+            console.log(`  ${key}: ${value}`);
+        }
+    }
+}
+// ---------------------------------------------------------
+// Verification mode
+// ---------------------------------------------------------
+function getVerificationMethod(mode) {
+    switch (mode) {
+        case "0":
+            return "Password";
+        case "1":
+            return "Fingerprint";
+        case "2":
+            return "Card";
+        case "3":
+            return "Face";
+        case "4":
+            return "Fingerprint + Password";
+        default:
+            return `Unknown (${mode})`;
+    }
+}
+// ---------------------------------------------------------
+// Device command queue
+// ---------------------------------------------------------
+function queueCommand(deviceSN, command) {
+    let queue = commandQueues.get(deviceSN);
+    if (!queue) {
+        queue = [];
+        commandQueues.set(deviceSN, queue);
+    }
+    queue.push(command);
+    console.log("\nCommand queued:");
+    console.log("Device :", deviceSN);
+    console.log("Command:", command);
+}
+// ---------------------------------------------------------
+// K40 polls this endpoint for commands
+// ---------------------------------------------------------
+app.get("/iclock/getrequest", (req, res) => {
+    const sn = String(req.query.SN || "");
+    // The device polls this endpoint continuously, so treat a poll as
+    // proof the device is alive and reachable.
+    registerDevice(req, sn);
+    console.log("\n----------------------------------------");
+    console.log("DEVICE COMMAND POLL");
+    console.log("----------------------------------------");
+    console.log("Device:", sn);
+    const queue = commandQueues.get(sn);
+    if (!queue || queue.length === 0) {
+        console.log("No commands waiting.");
+        res.type("text/plain");
+        res.send("OK");
+        return;
+    }
+    /**
+     * Send one command at a time.
+     *
+     * ZKTeco expects:
+     *
+     * C:<command ID>:<command>
+     *
+     * Command IDs must be simple integers.
+     */
+    const command = queue.shift();
+    commandIdCounter++;
+    const response = `C:${commandIdCounter}:${command}\n`;
+    console.log("Sending command:");
+    console.log(response);
+    res.type("text/plain");
+    res.send(response);
+});
+// ---------------------------------------------------------
+// Device command result
+// ---------------------------------------------------------
+app.post("/iclock/devicecmd", (req, res) => {
+    const sn = String(req.query.SN || "");
+    // A command result proves the device is alive.
+    registerDevice(req, sn);
+    console.log("\n----------------------------------------");
+    console.log("DEVICE COMMAND RESULT");
+    console.log("----------------------------------------");
+    console.log("Device:", sn);
+    console.log("Body:");
+    console.log(req.body);
+    // /iclock routes use a text parser, so req.body is a plain string
+    // like "ID=1&Return=0&CMD=DATA" (possibly several lines when the
+    // device confirms multiple commands at once).
+    const raw = typeof req.body === "string" ? req.body : String(req.body || "");
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed)
+            continue;
+        const params = new URLSearchParams(trimmed);
+        const id = params.get("ID") || "";
+        const returnCode = params.get("Return") ?? "";
+        const cmd = params.get("CMD") || "";
+        deviceCommandResults.unshift({
+            deviceSN: sn,
+            id,
+            command: cmd,
+            returnCode,
+            cmd: cmd,
+            // Full body so multi-line payloads (e.g. SHELL output or the
+            // INFO option list) are visible when debugging.
+            body: trimmed,
+            at: new Date().toISOString(),
+        });
+        // Keep only the most recent results.
+        if (deviceCommandResults.length > 50)
+            deviceCommandResults.pop();
+    }
+    res.type("text/plain");
+    res.send("OK");
+});
+/**
+ * GET /api/debug/device-results
+ *
+ * Returns the most recent command results reported by devices via
+ * POST /iclock/devicecmd. Return=0 means the device accepted and
+ * executed the command; anything else means it rejected it.
+ */
+app.get("/api/debug/device-results", (_req, res) => {
+    res.json({ count: deviceCommandResults.length, results: deviceCommandResults });
+});
+// ---------------------------------------------------------
+// REST API – consumed by the Next.js frontend
+// ---------------------------------------------------------
+/**
+ * GET /api/attendance
+ *
+ * Returns attendance events for house prefects only.
+ * Optional query params:
+ *   ?date=YYYY-MM-DD  – filter to a specific day (Sri Lankan time)
+ *   ?pin=NNNN         – filter to a specific user PIN
+ */
+app.get("/api/attendance", async (req, res) => {
+    const dateFilter = String(req.query.date || "");
+    const pinFilter = String(req.query.pin || "");
+    // Fetch all prefect pins so we only return house prefect attendance
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("pin");
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    const pinSet = new Set((prefectRows || []).map((r) => r.pin));
+    let query = supabase
+        .from("attendance_records")
+        .select("*")
+        .order("timestamp", { ascending: false });
+    if (dateFilter) {
+        query = query.eq("date", dateFilter);
+    }
+    if (pinFilter) {
+        query = query.eq("pin", pinFilter);
+    }
+    const { data: records, error } = await query;
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+    // Filter to house prefects only
+    const prefectRecords = (records || []).filter((row) => pinSet.has(row.pin));
+    // Enrich with user names from the in-memory cache
+    res.json({
+        count: prefectRecords.length,
+        events: prefectRecords.map((row) => {
+            const user = users.get(row.pin);
+            return {
+                pin: row.pin,
+                name: row.name || user?.Name || null,
+                timestamp: row.timestamp,
+                status: row.status,
+                verifyMode: row.verify_mode,
+                verifyMethod: getVerificationMethod(row.verify_mode),
+                workCode: row.work_code || null,
+                deviceSN: row.device_sn
+            };
+        })
+    });
+});
+/**
+ * GET /api/attendance/dates
+ *
+ * Returns distinct dates that have at least one prefect attendance record.
+ * A prefect is any user whose PIN matches a row in the prefects table.
+ */
+app.get("/api/attendance/dates", async (_req, res) => {
+    // Fetch all prefect pins
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("pin");
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    const pinSet = new Set((prefectRows || []).map((r) => r.pin));
+    const idToPin = new Map((prefectRows || []).map((r) => [r.id, r.pin]));
+    // Fetch all distinct dates with attendance records
+    const { data: allRecords, error: recErr } = await supabase
+        .from("attendance_records")
+        .select("date, pin");
+    if (recErr) {
+        res.status(500).json({ error: recErr.message });
+        return;
+    }
+    // Group raw scans by date (prefects only)
+    const dateMap = new Map();
+    for (const row of allRecords || []) {
+        if (!pinSet.has(row.pin))
+            continue;
+        let bucket = dateMap.get(row.date);
+        if (!bucket) {
+            bucket = { pins: new Set(), raw: 0 };
+            dateMap.set(row.date, bucket);
+        }
+        bucket.pins.add(row.pin);
+        bucket.raw++;
+    }
+    // A date is also an attendance date if its gate attendance was saved,
+    // even when no fingerprint was scanned that day.
+    const { data: gateRows, error: gateErr } = await supabase
+        .from("gate_attendance")
+        .select("date, prefect_id")
+        .eq("saved", true);
+    if (gateErr) {
+        res.status(500).json({ error: gateErr.message });
+        return;
+    }
+    const gateMap = new Map();
+    for (const row of gateRows || []) {
+        let bucket = gateMap.get(row.date);
+        if (!bucket) {
+            bucket = { pins: new Set(), hasGate: true };
+            gateMap.set(row.date, bucket);
+        }
+        // Translate prefect db-id to its PIN so raw scans and gate rows
+        // can be counted as the same person
+        bucket.pins.add(String(idToPin.get(row.prefect_id) ?? row.prefect_id));
+    }
+    const allDates = new Set([...dateMap.keys(), ...gateMap.keys()]);
+    const result = Array.from(allDates)
+        .map((date) => {
+        const raw = dateMap.get(date);
+        const gate = gateMap.get(date);
+        const pins = new Set([...(raw?.pins || []), ...(gate?.pins || [])]);
+        return {
+            date,
+            prefectCount: pins.size,
+            totalRecords: raw?.raw || 0,
+            hasGate: !!gate?.hasGate,
+        };
+    })
+        .filter((d) => d.prefectCount > 0)
+        .sort((a, b) => b.date.localeCompare(a.date));
+    res.json({ dates: result });
+});
+/**
+ * GET /api/attendance/date/:date
+ *
+ * Everything the Attendance detail page needs for one day:
+ *   - slots: morning / 11:15 / 1:30 sign-ins (earliest scan per prefect per slot)
+ *            with 'late' already computed for the morning slot
+ *   - gate:  all prefects from the prefects table with their saved gate status
+ *            (or null) plus whether the day's gate attendance is view-only
+ *   - morningSigninTime: the configured morning sign-in time ('HH:MM')
+ */
+app.get("/api/attendance/date/:date", async (req, res) => {
+    const date = String(req.params.date || "");
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
+        return;
+    }
+    const morningSigninTime = (await getSetting("morning_signin_time")) || "07:30";
+    // Fetch all prefects (gate list shows every prefect, sorted by name)
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("*")
+        .order("name", { ascending: true });
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    const prefects = prefectRows || [];
+    const prefectByPin = new Map(prefects.map((p) => [p.pin, p]));
+    // Fetch all records for this date (ascending so the earliest scan wins per slot)
+    const { data: rows, error: recErr } = await supabase
+        .from("attendance_records")
+        .select("*")
+        .eq("date", date)
+        .order("time", { ascending: true });
+    if (recErr) {
+        res.status(500).json({ error: recErr.message });
+        return;
+    }
+    const slots = { morning: [], second: [], third: [] };
+    const seen = {
+        morning: new Set(),
+        second: new Set(),
+        third: new Set(),
+    };
+    for (const row of rows || []) {
+        const prefect = prefectByPin.get(row.pin);
+        if (!prefect)
+            continue; // only house prefects
+        const slot = classifySignInSlot(row.time);
+        if (seen[slot].has(row.pin))
+            continue; // one sign-in per slot per prefect
+        seen[slot].add(row.pin);
+        slots[slot].push({
+            pin: row.pin,
+            name: row.name || prefect.name || `User ${row.pin}`,
+            class: prefect.class || null,
+            code: prefect.code || null,
+            registered: !!prefect.registered,
+            time: row.time,
+            late: slot === "morning"
+                ? row.time > morningThreshold(morningSigninTime)
+                : false,
+        });
+    }
+    // Saved gate-attendance rows for this date
+    const { data: gateRows, error: gateErr } = await supabase
+        .from("gate_attendance")
+        .select("*")
+        .eq("date", date);
+    if (gateErr) {
+        res.status(500).json({ error: gateErr.message });
+        return;
+    }
+    const gateList = gateRows || [];
+    const gateByPrefect = new Map(gateList.map((g) => [g.prefect_id, g]));
+    const gateSaved = gateList.length > 0 && gateList.every((g) => g.saved);
+    // Prefects who signed in late for the morning session should default
+    // to "Late" when the gate attendance tab is opened for this date.
+    const morningLateByPin = new Map();
+    for (const m of slots.morning) {
+        morningLateByPin.set(m.pin, !!m.late);
+    }
+    const gateEntries = prefects.map((p) => ({
+        prefectId: p.id,
+        pin: p.pin,
+        name: p.name,
+        class: p.class || null,
+        code: p.code || null,
+        registered: !!p.registered,
+        status: gateByPrefect.get(p.id)?.status || null,
+        // Used by the web app as the pre-filled mark for unsaved days.
+        defaultStatus: morningLateByPin.get(p.pin) ? "Late" : null,
+    }));
+    res.json({
+        date,
+        morningSigninTime,
+        gateSaved,
+        gateEntries,
+        slots,
+    });
+});
+/**
+ * GET /api/settings
+ *
+ * Returns app settings. Currently only the morning sign-in time.
+ */
+app.get("/api/settings", async (_req, res) => {
+    const { data, error } = await supabase
+        .from("settings")
+        .select("key, value");
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+    const map = {};
+    for (const row of data || []) {
+        map[row.key] = row.value;
+    }
+    res.json({
+        settings: {
+            morningSigninTime: map.morning_signin_time || "07:30",
+        },
+    });
+});
+/**
+ * PUT /api/settings
+ *
+ * Update app settings. Body: { morningSigninTime: "HH:MM" }
+ */
+app.put("/api/settings", async (req, res) => {
+    const morningSigninTime = String(req.body?.morningSigninTime || "").trim();
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(morningSigninTime)) {
+        res.status(400).json({ error: "morningSigninTime must be in HH:MM (24-hour) format" });
+        return;
+    }
+    const { error } = await supabase
+        .from("settings")
+        .upsert({
+        key: "morning_signin_time",
+        value: morningSigninTime,
+        updated_at: new Date().toISOString(),
+    }, { onConflict: "key" });
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+    res.json({ success: true, settings: { morningSigninTime } });
+});
+/**
+ * POST /api/gate-attendance/:date
+ *
+ * Save gate attendance for a date. Body: { entries: [{ prefectId, status }] }
+ * Status must be one of Present | Absent | Late | EG | ES | Traitor.
+ *
+ * Once saved, the date becomes view-only: further saves are rejected with 409.
+ */
+app.post("/api/gate-attendance/:date", async (req, res) => {
+    const date = String(req.params.date || "");
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
+        return;
+    }
+    const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    if (entries.length === 0) {
+        res.status(400).json({ error: "entries is required" });
+        return;
+    }
+    const GATE_STATUSES = new Set(["Present", "Absent", "Late", "EG", "ES", "Traitor"]);
+    for (const entry of entries) {
+        const prefectId = Number(entry?.prefectId);
+        const status = String(entry?.status || "");
+        if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUSES.has(status)) {
+            res.status(400).json({ error: `Invalid entry: prefectId must be a positive integer and status one of Present, Absent, Late, EG, ES, Traitor` });
+            return;
+        }
+    }
+    // A saved day is view-only
+    const { data: savedRows, error: savedErr } = await supabase
+        .from("gate_attendance")
+        .select("id")
+        .eq("date", date)
+        .eq("saved", true)
+        .limit(1);
+    if (savedErr) {
+        res.status(500).json({ error: savedErr.message });
+        return;
+    }
+    if (savedRows && savedRows.length > 0) {
+        res.status(409).json({ error: "Gate attendance for this date has already been saved and is view-only." });
+        return;
+    }
+    // Make sure the prefect ids exist
+    const ids = [...new Set(entries.map((e) => Number(e.prefectId)))];
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id")
+        .in("id", ids);
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    if (!prefectRows || prefectRows.length !== ids.length) {
+        res.status(400).json({ error: "One or more prefect ids do not exist" });
+        return;
+    }
+    const now = new Date().toISOString();
+    const upsertRows = entries.map((e) => ({
+        date,
+        prefect_id: Number(e.prefectId),
+        status: String(e.status),
+        saved: true,
+        updated_at: now,
+    }));
+    const { error: upsertErr } = await supabase
+        .from("gate_attendance")
+        .upsert(upsertRows, { onConflict: "date,prefect_id" });
+    if (upsertErr) {
+        res.status(500).json({ error: upsertErr.message });
+        return;
+    }
+    console.log(`Gate attendance saved for ${date} (${upsertRows.length} prefects)`);
+    res.json({ success: true, saved: true, count: upsertRows.length });
+});
+/**
+ * GET /api/gate-sheet
+ *
+ * Returns every house prefect together with their weekly gate-duty
+ * assignments. Each row has days: { 1: "MG"|null, ..., 5: ... }
+ * where 1 = Monday ... 5 = Friday.
+ */
+app.get("/api/gate-sheet", async (_req, res) => {
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("*")
+        .order("name", { ascending: true });
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    const { data: sheetRows, error: sheetErr } = await supabase
+        .from("gate_sheet")
+        .select("prefect_id, day_of_week, assignment");
+    if (sheetErr) {
+        res.status(500).json({ error: sheetErr.message });
+        return;
+    }
+    const byPrefect = new Map();
+    for (const row of sheetRows || []) {
+        let days = byPrefect.get(row.prefect_id);
+        if (!days) {
+            days = {};
+            byPrefect.set(row.prefect_id, days);
+        }
+        days[row.day_of_week] = row.assignment;
+    }
+    const rows = (prefectRows || []).map((p) => {
+        const days = byPrefect.get(p.id) || {};
+        return {
+            prefectId: p.id,
+            pin: p.pin,
+            name: p.name,
+            class: p.class || null,
+            registered: !!p.registered,
+            days: {
+                1: days[1] || null,
+                2: days[2] || null,
+                3: days[3] || null,
+                4: days[4] || null,
+                5: days[5] || null,
+            },
+        };
+    });
+    res.json({ rows });
+});
+/**
+ * PUT /api/gate-sheet
+ *
+ * Save the weekly gate-duty roster. Body:
+ *   { rows: [{ prefectId: number, days: { 1: "MG"|null, ..., 5: ... } }] }
+ *
+ * The client always sends the full grid, so the server replaces the
+ * assignments for the given prefects (delete + insert). Clearing a
+ * cell simply means that (prefect, day) row is not inserted.
+ */
+app.put("/api/gate-sheet", async (req, res) => {
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    if (rows.length === 0) {
+        res.status(400).json({ error: "rows is required" });
+        return;
+    }
+    const ASSIGNMENTS = new Set(["MG", "PG", "PBG"]);
+    const DAYS = [1, 2, 3, 4, 5];
+    const toInsert = [];
+    const prefectIds = new Set();
+    for (const row of rows) {
+        const prefectId = Number(row?.prefectId);
+        if (!Number.isInteger(prefectId) || prefectId <= 0) {
+            res.status(400).json({ error: "Invalid row: prefectId must be a positive integer" });
+            return;
+        }
+        prefectIds.add(prefectId);
+        const days = row?.days && typeof row.days === "object" ? row.days : {};
+        for (const day of DAYS) {
+            const value = days[day];
+            if (value === null || value === undefined || value === "")
+                continue;
+            const assignment = String(value).trim();
+            if (!ASSIGNMENTS.has(assignment)) {
+                res.status(400).json({
+                    error: `Invalid assignment "${assignment}" for prefect ${prefectId}, day ${day}. Must be MG, PG or PBG.`,
+                });
+                return;
+            }
+            toInsert.push({
+                prefect_id: prefectId,
+                day_of_week: day,
+                assignment,
+                updated_at: new Date().toISOString(),
+            });
+        }
+    }
+    // Make sure the prefect ids exist
+    const ids = [...prefectIds];
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id")
+        .in("id", ids);
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    if (!prefectRows || prefectRows.length !== ids.length) {
+        res.status(400).json({ error: "One or more prefect ids do not exist" });
+        return;
+    }
+    // Full replace for the affected prefects
+    const { error: delErr } = await supabase
+        .from("gate_sheet")
+        .delete()
+        .in("prefect_id", ids);
+    if (delErr) {
+        res.status(500).json({ error: delErr.message });
+        return;
+    }
+    if (toInsert.length > 0) {
+        const { error: insErr } = await supabase
+            .from("gate_sheet")
+            .insert(toInsert);
+        if (insErr) {
+            res.status(500).json({ error: insErr.message });
+            return;
+        }
+    }
+    console.log(`Gate sheet saved: ${toInsert.length} assignments for ${ids.length} prefects`);
+    res.json({ success: true, count: toInsert.length });
+});
+/**
+ * GET /api/users
+ *
+ * Returns all known users.
+ */
+app.get("/api/users", (_req, res) => {
+    const allUsers = Array.from(users.values());
+    res.json({
+        count: allUsers.length,
+        users: allUsers.map((u) => ({
+            pin: u.PIN,
+            name: u.Name || null,
+            privilege: u.Pri ?? u.Privilege ?? "0",
+            card: u.Card || null
+        }))
+    });
+});
+/**
+ * GET /api/prefects
+ *
+ * Returns all house prefects from the database.
+ */
+app.get("/api/prefects", async (_req, res) => {
+    const { data: rows, error } = await supabase
+        .from("prefects")
+        .select("*")
+        .order("id", { ascending: false });
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+    res.json({
+        count: rows.length,
+        prefects: rows
+    });
+});
+/**
+ * POST /api/prefects
+ *
+ * Create a new house prefect.
+ * Body: { name: string, class?: string, code?: string }
+ */
+app.post("/api/prefects", async (req, res) => {
+    const name = String(req.body?.name || "").trim();
+    const prefectClass = req.body?.class ? String(req.body.class).trim() : null;
+    const code = req.body?.code ? String(req.body.code).trim() : null;
+    if (!name) {
+        res.status(400).json({ error: "Name is required" });
+        return;
+    }
+    const pin = await nextPin();
+    const { data, error } = await supabase
+        .from("prefects")
+        .insert({ name, class: prefectClass, code, pin })
+        .select()
+        .single();
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+    res.status(201).json({
+        id: data.id,
+        name,
+        class: prefectClass,
+        code,
+        pin,
+        registered: false
+    });
+});
+/**
+ * PUT /api/prefects/:id
+ *
+ * Update a house prefect's details (name, class, code).
+ * If the prefect is already enrolled on the device, the new name
+ * is also pushed to the device so the display stays in sync.
+ */
+app.put("/api/prefects/:id", async (req, res) => {
+    const id = Number(req.params.id);
+    if (!id) {
+        res.status(400).json({ error: "Invalid ID" });
+        return;
+    }
+    const { data: existing, error: fetchErr } = await supabase
+        .from("prefects")
+        .select("*")
+        .eq("id", id)
+        .single();
+    if (fetchErr || !existing) {
+        res.status(404).json({ error: "Prefect not found" });
+        return;
+    }
+    const body = req.body || {};
+    const name = body.name !== undefined
+        ? String(body.name).trim()
+        : existing.name;
+    if (!name) {
+        res.status(400).json({ error: "Name is required" });
+        return;
+    }
+    const patch = { name };
+    if (body.class !== undefined) {
+        patch.class = body.class ? String(body.class).trim() : null;
+    }
+    if (body.code !== undefined) {
+        patch.code = body.code ? String(body.code).trim() : null;
+    }
+    const { data: updated, error: updateErr } = await supabase
+        .from("prefects")
+        .update(patch)
+        .eq("id", id)
+        .select()
+        .single();
+    if (updateErr || !updated) {
+        res.status(500).json({ error: updateErr?.message || "Failed to update prefect" });
+        return;
+    }
+    // Keep the name shown on the ZKTeco device in sync
+    if (updated.registered && name !== existing.name) {
+        const deviceList = Array.from(devices.values());
+        if (deviceList.length > 0) {
+            const deviceSN = deviceList[0].serialNumber;
+            const zkName = name.replace(/\t/g, " ");
+            queueCommand(deviceSN, `DATA UPDATE USERINFO PIN=${updated.pin}\tName=${zkName}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0`);
+            console.log(`Queued device name update for PIN ${updated.pin}: ${zkName}`);
+        }
+    }
+    res.json({
+        id: updated.id,
+        name: updated.name,
+        class: updated.class || null,
+        code: updated.code || null,
+        pin: updated.pin,
+        registered: !!updated.registered
+    });
+});
+/**
+ * DELETE /api/prefects/:id
+ *
+ * Delete a house prefect.
+ */
+app.delete("/api/prefects/:id", async (req, res) => {
+    const id = Number(req.params.id);
+    if (!id) {
+        res.status(400).json({ error: "Invalid ID" });
+        return;
+    }
+    // Look up the prefect before deleting so we can remove from device
+    const { data: prefect, error: fetchErr } = await supabase
+        .from("prefects")
+        .select("*")
+        .eq("id", id)
+        .single();
+    if (fetchErr || !prefect) {
+        res.status(404).json({ error: "Prefect not found" });
+        return;
+    }
+    // Queue a command to remove the user from the ZKTeco device
+    const deviceList = Array.from(devices.values());
+    if (deviceList.length > 0 && prefect.registered) {
+        const deviceSN = deviceList[0].serialNumber;
+        queueCommand(deviceSN, `DATA DELETE USERINFO PIN=${prefect.pin}`);
+        console.log(`Queued delete for PIN ${prefect.pin} on device ${deviceSN}`);
+    }
+    await supabase
+        .from("prefects")
+        .delete()
+        .eq("id", id);
+    // Remove attendance records from Supabase
+    await supabase
+        .from("attendance_records")
+        .delete()
+        .eq("pin", prefect.pin);
+    // Remove gate-attendance entries for this prefect
+    await supabase
+        .from("gate_attendance")
+        .delete()
+        .eq("prefect_id", id);
+    // Remove gate-sheet (weekly roster) rows for this prefect
+    await supabase
+        .from("gate_sheet")
+        .delete()
+        .eq("prefect_id", id);
+    // Also remove from in-memory cache
+    for (let i = attendanceLog.length - 1; i >= 0; i--) {
+        if (attendanceLog[i].PIN === prefect.pin) {
+            attendanceLog.splice(i, 1);
+        }
+    }
+    console.log(`Deleted attendance records for PIN ${prefect.pin}`);
+    res.json({ success: true });
+});
+/**
+ * POST /api/prefects/:id/register-device
+ *
+ * Queue a command to register this user on the ZKTeco K40 Pro.
+ * The device will pick this up on its next poll of /iclock/getrequest.
+ */
+app.post("/api/prefects/:id/register-device", async (req, res) => {
+    const id = Number(req.params.id);
+    if (!id) {
+        res.status(400).json({ error: "Invalid ID" });
+        return;
+    }
+    const { data: prefect, error: fetchErr } = await supabase
+        .from("prefects")
+        .select("*")
+        .eq("id", id)
+        .single();
+    if (fetchErr || !prefect) {
+        res.status(404).json({ error: "Prefect not found" });
+        return;
+    }
+    // Get the first connected device
+    const deviceList = Array.from(devices.values());
+    if (deviceList.length === 0) {
+        res.status(503).json({ error: "No ZKTeco device is connected" });
+        return;
+    }
+    const deviceSN = deviceList[0].serialNumber;
+    /**
+     * ZKTeco ADMS command to add a user on the K40 Pro.
+     *
+     * Confirmed working on K40 Pro (firmware Ver 6.60):
+     *   DATA UPDATE USERINFO PIN=<pin>\tName=<name>\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0
+     *
+     * This mirrors the exact key=value format the device sends when
+     * it pushes USERINFO data to us. The field casing and table name
+     * must match what the device firmware expects.
+     */
+    const zkName = prefect.name.replace(/\t/g, " ");
+    // Step 1: Create/update the user on the device
+    const userCommand = `DATA UPDATE USERINFO PIN=${prefect.pin}\tName=${zkName}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0`;
+    queueCommand(deviceSN, userCommand);
+    // Step 2: Trigger fingerprint enrollment on the device.
+    // ENROLL_FP tells the K40 Pro to show "Place your finger" on screen.
+    // PIN = user ID, FID = finger slot (0 = first finger),
+    // RETRY = number of attempts allowed, OVERWRITE = 1 to replace existing.
+    const enrollCommand = `ENROLL_FP PIN=${prefect.pin}\tFID=0\tRETRY=3\tOVERWRITE=1`;
+    queueCommand(deviceSN, enrollCommand);
+    console.log(`\nQueued device registration for prefect: ${prefect.name} (PIN: ${prefect.pin})`);
+    console.log(`Queued ENROLL_FP for PIN ${prefect.pin} on device ${deviceSN}`);
+    res.json({
+        success: true,
+        message: `Enrollment command queued for device ${deviceSN}. The device should now prompt the user to place their finger.`,
+        pin: prefect.pin,
+        deviceSN
+    });
+});
+/**
+ * POST /api/debug/command
+ *
+ * Queue an arbitrary command to the first connected device.
+ * For debugging different command formats.
+ */
+app.post("/api/debug/command", (req, res) => {
+    const command = String(req.body?.command || "").trim();
+    if (!command) {
+        res.status(400).json({ error: "command is required" });
+        return;
+    }
+    const deviceList = Array.from(devices.values());
+    if (deviceList.length === 0) {
+        res.status(503).json({ error: "No device connected" });
+        return;
+    }
+    const deviceSN = deviceList[0].serialNumber;
+    queueCommand(deviceSN, command);
+    res.json({ success: true, deviceSN, command });
+});
+/**
+ * Return the current Sri Lankan wall-clock time as "YYYY-MM-DD HH:MM:SS".
+ *
+ * Sri Lanka is UTC+5:30. getTimezoneOffset() returns minutes in the opposite
+ * direction (UTC = local + offset), so we first convert the Date to UTC
+ * milliseconds, then add the +5:30 offset to obtain Sri Lankan local time.
+ * This is correct regardless of the timezone the server process runs in.
+ */
+function getSriLankanTimeString() {
+    const now = new Date();
+    const slMs = now.getTime() + 5.5 * 3600000;
+    const slDate = new Date(slMs);
+    return slDate.toISOString().replace("T", " ").substring(0, 19);
+}
+/**
+ * POST /api/sms
+ *
+ * Send an SMS (short message / notice) to the ZKTeco device screen.
+ * The device will pick it up on its next poll of /iclock/getrequest.
+ *
+ * Body: { message: string, pin?: string, minutes?: number }
+ *   - message: The text notice to store on the device.
+ *   - pin: Optional user PIN. If provided, the SMS is private and shown
+ *          to that user only (TAG=254 + USER_SMS assignment). If omitted
+ *          or empty, the SMS is public/broadcast to all users (TAG=253).
+ *   - minutes: How long the notice stays effective (PUSH SDK "MIN" field).
+ *              Defaults to 240 (4 hours).
+ *
+ * StartTime is back-dated by 30 minutes to compensate for the device
+ * clock running behind Sri Lanka time (see DEVICE_CLOCK_SKEW_MINUTES),
+ * so the notice is active immediately when the device receives it.
+ */
+app.post("/api/sms", (req, res) => {
+    const message = String(req.body?.message || "")
+        // A single-line, tab-delimited command: strip anything that would
+        // break the frame (tabs, newlines, other control chars).
+        .replace(/[\t\r\n\u0000-\u001f\u007f]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    const pin = req.body?.pin ? String(req.body.pin).trim() : null;
+    if (!message) {
+        res.status(400).json({ error: "Message is required" });
+        return;
+    }
+    const deviceList = Array.from(devices.values());
+    if (deviceList.length === 0) {
+        res.status(503).json({ error: "No ZKTeco device is connected" });
+        return;
+    }
+    const deviceSN = deviceList[0].serialNumber;
+    /**
+     * ZKTeco PUSH SDK v3.2.0 – Data Sync commands (Section 7.1):
+     *
+     *   DATA <SUBCMD>
+     *
+     * where <SUBCMD> for short messages (Section 7.11.1) is:
+     *
+     *   UPDATE SMS MSG=<message>\tTAG=<tag>\tUID=<uid>\tMIN=<min>\tStartTime=<datetime>
+     *
+     * Parameters (Section 7.11.1):
+     *   TAG:       253 = public SMS (all enrolled users), 254 = private SMS.
+     *   UID:       The short message's own ID (used to reference/delete it).
+     *              Not a user PIN.
+     *   MIN:       How long (minutes) the message is effective/displayed.
+     *   StartTime: Message start time, YYYY-MM-DD HH:MM:SS.
+     *
+     * A private SMS must ALSO be assigned to a user with (Section 7.11.2):
+     *
+     *   UPDATE USER_SMS PIN=<pin>\tUID=<uid>
+     */
+    smsIdCounter++;
+    const uid = String(smsIdCounter);
+    const tag = pin ? "254" : "253";
+    // The K40 Pro's clock runs ~30 minutes behind Sri Lanka time: when it
+    // connects to the ADMS server it ends up at UTC+05:00 instead of
+    // UTC+05:30. A StartTime of "now" is therefore still ~30 minutes in the
+    // device's future, so the message window never starts. Back-date the
+    // StartTime by the measured skew so the window is active immediately
+    // from the device's point of view.
+    const DEVICE_CLOCK_SKEW_MINUTES = 30;
+    const slMs = Date.now() + 5.5 * 3600000 - DEVICE_CLOCK_SKEW_MINUTES * 60000;
+    const startTime = new Date(slMs).toISOString().replace("T", " ").substring(0, 19);
+    // Optional: how long the notice stays effective (PUSH SDK "MIN" field).
+    let minutes = 240;
+    if (req.body?.minutes !== undefined && req.body?.minutes !== null) {
+        const parsed = Number(req.body.minutes);
+        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
+            res.status(400).json({ error: "minutes must be between 1 and 1440" });
+            return;
+        }
+        minutes = Math.floor(parsed);
+    }
+    const commands = [
+        `DATA UPDATE SMS MSG=${message}\tTAG=${tag}\tUID=${uid}\tMIN=${minutes}\tStartTime=${startTime}`,
+    ];
+    if (pin) {
+        commands.push(`DATA UPDATE USER_SMS PIN=${pin}\tUID=${uid}`);
+    }
+    for (const cmd of commands) {
+        queueCommand(deviceSN, cmd);
+    }
+    console.log(`\nSMS queued for device ${deviceSN}:`);
+    console.log(`  Message : ${message}`);
+    console.log(`  Target  : ${pin ? `PIN ${pin}` : "All users"}`);
+    console.log(`  Minutes : ${minutes}`);
+    console.log(`  Commands:`);
+    for (const cmd of commands)
+        console.log(`    ${cmd}`);
+    res.json({
+        success: true,
+        message: `SMS queued for device ${deviceSN}`,
+        deviceSN,
+        target: pin || "all",
+        uid,
+    });
+});
+/**
+ * GET /api/devices
+ *
+ * Returns devices that have contacted this server.
+ */
+app.get("/api/devices", (_req, res) => {
+    const allDevices = Array.from(devices.values());
+    res.json({
+        count: allDevices.length,
+        devices: allDevices.map((d) => ({
+            serialNumber: d.serialNumber,
+            lastSeen: d.lastSeen.toISOString(),
+            ip: d.ip || null
+        }))
+    });
+});
+// ---------------------------------------------------------
+// Catch-all logger
+// ---------------------------------------------------------
+app.all("/{*splat}", (req, res) => {
+    console.log("\n----------------------------------------");
+    console.log("UNKNOWN REQUEST");
+    console.log("----------------------------------------");
+    console.log("Method :", req.method);
+    console.log("URL    :", req.originalUrl);
+    console.log("Headers:", req.headers);
+    console.log("Body   :", req.body);
+    res.type("text/plain");
+    res.send("OK");
+});
+// ---------------------------------------------------------
+// Start server
+// ---------------------------------------------------------
+app.listen(PORT, "0.0.0.0", () => {
+    console.log("");
+    console.log("========================================");
+    console.log("       ZKTECO ADMS SERVER");
+    console.log("========================================");
+    console.log(`Listening on: 0.0.0.0:${PORT}`);
+    console.log("");
+});
