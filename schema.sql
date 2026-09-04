@@ -1,0 +1,155 @@
+-- ============================================================
+-- House Prefect Attendance – Supabase (PostgreSQL) Schema
+-- ============================================================
+-- Run this in the Supabase SQL Editor (Dashboard → SQL Editor).
+-- Idempotent: safe to run multiple times against an existing DB.
+--
+-- Tables:
+--   prefects            House prefects (name, class, code, PIN)
+--   attendance_records  Raw fingerprint/attendance events pushed by
+--                       the ZKTeco K40 Pro via ADMS
+--   settings            Key/value app settings (morning sign-in time)
+--   gate_attendance     Saved gate-attendance statuses per prefect
+--                       per date (Present / Absent / Late / EG / ES /
+--                       Traitor)
+--   gate_sheet          Weekly gate-duty roster: which day (Mon-Fri)
+--                       each prefect is assigned to the gate
+--                       (MG = Morning Gate, PG = Post Gate, PBG = ?)
+
+-- -----------------------------------------------------------
+-- prefects
+-- -----------------------------------------------------------
+-- PIN maps 1:1 to the ZKTeco device user id (primary key of the
+-- prefect, so the prefect "id" is the fingerprint id on device).
+-- registered is only set to true once the device CONFIRMS the
+-- fingerprint template (OPERLOG FP event), never optimistically.
+
+CREATE TABLE IF NOT EXISTS prefects (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        TEXT NOT NULL,
+    class       TEXT,
+    code        TEXT,
+    pin         TEXT UNIQUE NOT NULL,
+    registered  BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Older installs: add the class column without dropping data.
+ALTER TABLE prefects ADD COLUMN IF NOT EXISTS class TEXT;
+
+-- -----------------------------------------------------------
+-- attendance_records
+-- -----------------------------------------------------------
+-- Raw sign-in events pushed by the device. The three daily
+-- sign-in slots (morning / 11:15 / 1:30) are derived from the
+-- scan time at read time, so rule changes never rewrite history.
+
+CREATE TABLE IF NOT EXISTS attendance_records (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    pin         TEXT NOT NULL,
+    name        TEXT,
+    timestamp   TEXT NOT NULL,   -- 'YYYY-MM-DD HH:MM:SS' (Sri Lanka)
+    date        TEXT NOT NULL,   -- 'YYYY-MM-DD'
+    time        TEXT NOT NULL,   -- 'HH:MM:SS'
+    status      TEXT NOT NULL,
+    verify_mode TEXT NOT NULL,
+    device_sn   TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance_records(date);
+CREATE INDEX IF NOT EXISTS idx_attendance_pin  ON attendance_records(pin);
+
+-- -----------------------------------------------------------
+-- settings
+-- -----------------------------------------------------------
+-- App-wide key/value settings.
+--   'morning_signin_time' – target morning sign-in time 'HH:MM'.
+--     Latecomers for the morning sign-in are anyone whose morning
+--     scan is AFTER this time. Changeable from the web app because
+--     it changes often.
+
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO settings (key, value)
+VALUES ('morning_signin_time', '07:30')
+ON CONFLICT (key) DO NOTHING;
+
+-- -----------------------------------------------------------
+-- gate_attendance
+-- -----------------------------------------------------------
+-- One row per prefect per date. A row only exists after the gate
+-- attendance has been SAVED from the web app; 'saved' makes the
+-- date view-only (the server rejects further changes).
+-- Status values: Present | Absent | Late | EG | ES | Traitor
+
+CREATE TABLE IF NOT EXISTS gate_attendance (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    date        TEXT NOT NULL,                     -- 'YYYY-MM-DD'
+    prefect_id  BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CONSTRAINT gate_attendance_status_check
+                CHECK (status IN ('Present', 'Absent', 'Late', 'EG', 'ES', 'Traitor')),
+    saved       BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (date, prefect_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gate_date ON gate_attendance(date);
+
+-- Upgrade existing databases that were created before 'Traitor' existed:
+-- replace the old status CHECK constraint with the new allowed set.
+ALTER TABLE gate_attendance DROP CONSTRAINT IF EXISTS gate_attendance_status_check;
+ALTER TABLE gate_attendance ADD CONSTRAINT gate_attendance_status_check
+    CHECK (status IN ('Present', 'Absent', 'Late', 'EG', 'ES', 'Traitor'));
+
+-- -----------------------------------------------------------
+-- gate_sheet
+-- -----------------------------------------------------------
+-- The weekly gate-duty roster. One row per prefect per weekday
+-- (1 = Monday ... 5 = Friday). 'assignment' is the duty the
+-- prefect is assigned to on that day: MG, PG or PBG.
+-- Saving the sheet from the web app replaces the rows for the
+-- prefects being saved (delete + insert), so a cell that is
+-- cleared simply has no row.
+
+CREATE TABLE IF NOT EXISTS gate_sheet (
+    prefect_id  BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    day_of_week SMALLINT NOT NULL CHECK (day_of_week BETWEEN 1 AND 5),
+    assignment  TEXT NOT NULL CHECK (assignment IN ('MG', 'PG', 'PBG')),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (prefect_id, day_of_week)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gate_sheet_prefect ON gate_sheet(prefect_id);
+
+-- -----------------------------------------------------------
+-- (Optional) Row-level security policies
+-- -----------------------------------------------------------
+-- The service_role key bypasses RLS, so these are only needed
+-- if you later switch to the anon key for the frontend.
+
+ALTER TABLE prefects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE attendance_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gate_attendance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gate_sheet ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Allow all for service_role" ON prefects
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON attendance_records
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON settings
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON gate_attendance
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON gate_sheet
+    FOR ALL USING (auth.role() = 'service_role');
