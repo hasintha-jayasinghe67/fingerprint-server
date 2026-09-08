@@ -11,7 +11,7 @@
 --   settings            Key/value app settings (morning sign-in time)
 --   gate_attendance     Saved gate-attendance statuses per prefect
 --                       per date (Present / Absent / Late / EG / ES /
---                       Traitor)
+--                       Traitor / To be marked)
 --   gate_sheet          Weekly gate-duty roster: which day (Mon-Fri)
 --                       each prefect is assigned to the gate
 --                       (MG = Morning Gate, PG = Post Gate, PBG = ?)
@@ -85,14 +85,14 @@ ON CONFLICT (key) DO NOTHING;
 -- One row per prefect per date. A row only exists after the gate
 -- attendance has been SAVED from the web app; 'saved' makes the
 -- date view-only (the server rejects further changes).
--- Status values: Present | Absent | Late | EG | ES | Traitor
+-- Status values: Present | Absent | Late | EG | ES | Traitor | To be marked
 
 CREATE TABLE IF NOT EXISTS gate_attendance (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     date        TEXT NOT NULL,                     -- 'YYYY-MM-DD'
     prefect_id  BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
     status      TEXT NOT NULL CONSTRAINT gate_attendance_status_check
-                CHECK (status IN ('Present', 'Absent', 'Late', 'EG', 'ES', 'Traitor')),
+                CHECK (status IN ('Present', 'Absent', 'Late', 'EG', 'ES', 'Traitor', 'To be marked')),
     saved       BOOLEAN NOT NULL DEFAULT FALSE,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -101,11 +101,11 @@ CREATE TABLE IF NOT EXISTS gate_attendance (
 
 CREATE INDEX IF NOT EXISTS idx_gate_date ON gate_attendance(date);
 
--- Upgrade existing databases that were created before 'Traitor' existed:
--- replace the old status CHECK constraint with the new allowed set.
+-- Upgrade existing databases: replace the status CHECK constraint with the
+-- current allowed set (includes Traitor and To be marked).
 ALTER TABLE gate_attendance DROP CONSTRAINT IF EXISTS gate_attendance_status_check;
 ALTER TABLE gate_attendance ADD CONSTRAINT gate_attendance_status_check
-    CHECK (status IN ('Present', 'Absent', 'Late', 'EG', 'ES', 'Traitor'));
+    CHECK (status IN ('Present', 'Absent', 'Late', 'EG', 'ES', 'Traitor', 'To be marked'));
 
 -- -----------------------------------------------------------
 -- gate_sheet

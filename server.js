@@ -891,6 +891,32 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     for (const m of slots.morning) {
         morningLateByPin.set(m.pin, !!m.late);
     }
+    // Prefects who scanned in any daily slot are treated as "signed in"
+    // for gate-duty filtering on the gate attendance tabs.
+    const signedInPins = new Set([
+        ...slots.morning.map((e) => e.pin),
+        ...slots.second.map((e) => e.pin),
+        ...slots.third.map((e) => e.pin),
+    ]);
+    // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
+    // only stores Mon–Fri (1–5).
+    const [y, m, d] = date.split("-").map(Number);
+    const jsDow = new Date(y, m - 1, d).getDay(); // 0 = Sun
+    const dayOfWeek = jsDow === 0 ? 7 : jsDow;
+    const gateAssignmentByPrefect = new Map();
+    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
+        const { data: dutyRows, error: dutyErr } = await supabase
+            .from("gate_sheet")
+            .select("prefect_id, assignment")
+            .eq("day_of_week", dayOfWeek);
+        if (dutyErr) {
+            res.status(500).json({ error: dutyErr.message });
+            return;
+        }
+        for (const row of dutyRows || []) {
+            gateAssignmentByPrefect.set(row.prefect_id, row.assignment);
+        }
+    }
     const gateEntries = prefects.map((p) => ({
         prefectId: p.id,
         pin: p.pin,
@@ -900,12 +926,19 @@ app.get("/api/attendance/date/:date", async (req, res) => {
         registered: !!p.registered,
         status: gateByPrefect.get(p.id)?.status || null,
         // Used by the web app as the pre-filled mark for unsaved days.
-        defaultStatus: morningLateByPin.get(p.pin) ? "Late" : null,
+        // Latecomers default to Late; everyone else starts as "To be marked"
+        // until Present/Absent/excuses are applied.
+        defaultStatus: morningLateByPin.get(p.pin) ? "Late" : "To be marked",
+        // Gate-sheet assignment for this date's weekday (MG / PG / PBG), if any.
+        gateAssignment: gateAssignmentByPrefect.get(p.id) || null,
+        // True when the prefect has at least one fingerprint scan today.
+        signedIn: signedInPins.has(p.pin),
     }));
     res.json({
         date,
         morningSigninTime,
         gateSaved,
+        dayOfWeek,
         gateEntries,
         slots,
     });
@@ -960,10 +993,12 @@ app.put("/api/settings", async (req, res) => {
 /**
  * POST /api/gate-attendance/:date
  *
- * Save gate attendance for a date. Body: { entries: [{ prefectId, status }] }
- * Status must be one of Present | Absent | Late | EG | ES | Traitor.
+ * Save gate attendance for a date.
+ * Body: { entries: [{ prefectId, status }], force?: boolean }
+ * Status must be one of Present | Absent | Late | EG | ES | Traitor | To be marked.
  *
- * Once saved, the date becomes view-only: further saves are rejected with 409.
+ * Once saved, further saves are rejected with 409 unless force=true
+ * (used for superuser edits and post-save excuse application).
  */
 app.post("/api/gate-attendance/:date", async (req, res) => {
     const date = String(req.params.date || "");
@@ -972,20 +1007,29 @@ app.post("/api/gate-attendance/:date", async (req, res) => {
         return;
     }
     const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const force = req.body?.force === true;
     if (entries.length === 0) {
         res.status(400).json({ error: "entries is required" });
         return;
     }
-    const GATE_STATUSES = new Set(["Present", "Absent", "Late", "EG", "ES", "Traitor"]);
+    const GATE_STATUSES = new Set([
+        "Present",
+        "Absent",
+        "Late",
+        "EG",
+        "ES",
+        "Traitor",
+        "To be marked",
+    ]);
     for (const entry of entries) {
         const prefectId = Number(entry?.prefectId);
         const status = String(entry?.status || "");
         if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUSES.has(status)) {
-            res.status(400).json({ error: `Invalid entry: prefectId must be a positive integer and status one of Present, Absent, Late, EG, ES, Traitor` });
+            res.status(400).json({ error: `Invalid entry: prefectId must be a positive integer and status one of Present, Absent, Late, EG, ES, Traitor, To be marked` });
             return;
         }
     }
-    // A saved day is view-only
+    // A saved day is view-only unless force is set
     const { data: savedRows, error: savedErr } = await supabase
         .from("gate_attendance")
         .select("id")
@@ -996,7 +1040,7 @@ app.post("/api/gate-attendance/:date", async (req, res) => {
         res.status(500).json({ error: savedErr.message });
         return;
     }
-    if (savedRows && savedRows.length > 0) {
+    if (savedRows && savedRows.length > 0 && !force) {
         res.status(409).json({ error: "Gate attendance for this date has already been saved and is view-only." });
         return;
     }
