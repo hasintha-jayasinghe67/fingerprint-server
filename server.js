@@ -207,10 +207,9 @@ app.all("/iclock/cdata", async (req, res) => {
     // SyncTime interval we advertise in the options handshake.
     // The answer must be Time=<YYYY-MM-DDThh:mm:ss><±hh:mm>.
     //
-    // Without this the K40 Pro never gets a time reference and
-    // drifts; we measured its RTC sitting at UTC+05:00 (30 minutes
-    // behind Sri Lanka's UTC+05:30), which made every punch and
-    // every scheduled message window 30 minutes early.
+    // TimeZone in the handshake (minutes east of UTC) must match
+    // this offset. Without TimeZone=330 the K40 Pro treats the zone
+    // as UTC+05:00 and sets its clock 30 minutes early.
     // -----------------------------------------------------
     if (String(req.query.type || "").toLowerCase() === "time") {
         console.log("Type   : Device time sync request");
@@ -235,8 +234,12 @@ app.all("/iclock/cdata", async (req, res) => {
          * is alive and provides configuration information.
          *
          * SyncTime (seconds) tells the device how often to re-request
-         * the time via the type=time endpoint above, so its clock is
-         * kept in sync with Sri Lankan time.
+         * the time via the type=time endpoint above.
+         *
+         * TimeZone is minutes east of UTC (330 = Sri Lanka UTC+05:30).
+         * The K40 Pro expects an integer minute offset here — fractional
+         * hour forms like 5.5 are truncated to 5 and leave the RTC
+         * 30 minutes early.
          */
         res.type("text/plain");
         res.send(`GET OPTION FROM: ${sn}
@@ -251,6 +254,7 @@ TransInterval=1
 TransFlag=TransData AttLog\tOpLog\tEnrollUser\tChgUser\tEnrollFP\tChgFP\tFPImag
 Realtime=1
 SyncTime=300
+TimeZone=330
 Encrypt=None
 0`);
         console.log("Handshake response sent.");
@@ -1458,9 +1462,8 @@ function getSriLankanTimeString() {
  *   - minutes: How long the notice stays effective (PUSH SDK "MIN" field).
  *              Defaults to 240 (4 hours).
  *
- * StartTime is back-dated by 30 minutes to compensate for the device
- * clock running behind Sri Lanka time (see DEVICE_CLOCK_SKEW_MINUTES),
- * so the notice is active immediately when the device receives it.
+ * StartTime is Sri Lankan wall-clock "now". The device timezone is set
+ * via TimeZone=330 in the ADMS handshake so its clock matches.
  */
 app.post("/api/sms", (req, res) => {
     const message = String(req.body?.message || "")
@@ -1503,15 +1506,7 @@ app.post("/api/sms", (req, res) => {
     smsIdCounter++;
     const uid = String(smsIdCounter);
     const tag = pin ? "254" : "253";
-    // The K40 Pro's clock runs ~30 minutes behind Sri Lanka time: when it
-    // connects to the ADMS server it ends up at UTC+05:00 instead of
-    // UTC+05:30. A StartTime of "now" is therefore still ~30 minutes in the
-    // device's future, so the message window never starts. Back-date the
-    // StartTime by the measured skew so the window is active immediately
-    // from the device's point of view.
-    const DEVICE_CLOCK_SKEW_MINUTES = 30;
-    const slMs = Date.now() + 5.5 * 3600000 - DEVICE_CLOCK_SKEW_MINUTES * 60000;
-    const startTime = new Date(slMs).toISOString().replace("T", " ").substring(0, 19);
+    const startTime = getSriLankanTimeString();
     // Optional: how long the notice stays effective (PUSH SDK "MIN" field).
     let minutes = 240;
     if (req.body?.minutes !== undefined && req.body?.minutes !== null) {
