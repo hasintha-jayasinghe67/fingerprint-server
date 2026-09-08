@@ -152,25 +152,30 @@ const attendanceLog: AttendanceEvent[] = [];
 // Supabase helpers
 // ---------------------------------------------------------
 
-// Auto-increment PIN: find max existing PIN and increment
+// Auto-increment PIN: find max existing PIN and increment.
+// pin is TEXT — never ORDER BY pin (lexicographic: "9" > "10"), which
+// reused existing PINs and tripped prefects_pin_key once double-digit pins existed.
 async function nextPin(): Promise<string> {
     // PINs to skip: 2 is used by an existing on-device user
     const SKIP_PINS = new Set([2]);
 
     const { data, error } = await supabase
         .from("prefects")
-        .select("pin")
-        .order("pin", { ascending: false })
-        .limit(1)
-        .single();
+        .select("pin");
 
-    let next = 0;
+    const used = new Set<number>();
+    let max = 0;
     if (data && !error) {
-        next = Number(data.pin) + 1;
-    } else {
-        next = 1;
+        for (const row of data) {
+            const n = Number(row.pin);
+            if (!Number.isFinite(n)) continue;
+            used.add(n);
+            if (n > max) max = n;
+        }
     }
-    while (SKIP_PINS.has(next)) next++;
+
+    let next = max + 1;
+    while (SKIP_PINS.has(next) || used.has(next)) next++;
     return String(next);
 }
 
