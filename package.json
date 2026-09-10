@@ -8,7 +8,9 @@
   "main": "server.ts",
   "scripts": {
     "start": "tsx server.ts",
+    "start:node": "node server.js",
     "dev": "tsx watch server.ts",
+    "build:js": "esbuild server.ts --platform=node --format=cjs --outfile=server.js --packages=external",
     "test": "echo \"Error: no test specified\" && exit 1",
     "build": "tsc",
     "seed:dummy": "tsx scripts/dummy-attendance.ts seed",
