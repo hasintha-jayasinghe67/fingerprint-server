@@ -255,6 +255,27 @@ function morningLateThreshold(
         : NON_GATE_MORNING_THRESHOLD;
 }
 
+/** Calendar weekday 1=Mon ... 7=Sun for a 'YYYY-MM-DD' date (local). */
+function dayOfWeekForDate(date: string): number {
+    const [y, m, d] = date.split("-").map(Number);
+    const jsDow = new Date(y, m - 1, d).getDay(); // 0 = Sun
+    return jsDow === 0 ? 7 : jsDow;
+}
+
+/**
+ * Whether a morning-slot scan is late.
+ * Gate-assigned that day → after settings time; otherwise → after 07:00.
+ */
+function isMorningScanLate(
+    time: string,
+    morningSigninTime: string,
+    hasGateAssignment: boolean
+): boolean {
+    const t = String(time || "00:00:00");
+    if (classifySignInSlot(t) !== "morning") return false;
+    return t > morningLateThreshold(morningSigninTime, hasGateAssignment);
+}
+
 // ---------------------------------------------------------
 // Settings helpers
 // ---------------------------------------------------------
@@ -958,22 +979,46 @@ app.get("/api/debug/device-results", (_req: Request, res: Response) => {
  * Optional query params:
  *   ?date=YYYY-MM-DD  – filter to a specific day (Sri Lankan time)
  *   ?pin=NNNN         – filter to a specific user PIN
+ *
+ * Each event includes `late` for morning scans (gate-duty uses settings
+ * time; no gate assignment → late after 07:00).
  */
 app.get("/api/attendance", async (req: Request, res: Response) => {
     const dateFilter = String(req.query.date || "");
     const pinFilter = String(req.query.pin || "");
 
-    // Fetch all prefect pins so we only return house prefect attendance
+    const morningSigninTime = (await getSetting("morning_signin_time")) || "07:30";
+
+    // Fetch prefects so we only return house prefect attendance and can
+    // resolve gate-duty late cutoffs by prefect id.
     const { data: prefectRows, error: prefectErr } = await supabase
         .from("prefects")
-        .select("pin");
+        .select("id, pin");
 
     if (prefectErr) {
         res.status(500).json({ error: prefectErr.message });
         return;
     }
 
-    const pinSet = new Set((prefectRows || []).map((r) => r.pin));
+    const prefectByPin = new Map(
+        (prefectRows || []).map((r: any) => [r.pin, r])
+    );
+
+    // Gate assignments keyed by "dayOfWeek:prefectId"
+    const { data: dutyRows, error: dutyErr } = await supabase
+        .from("gate_sheet")
+        .select("prefect_id, day_of_week");
+
+    if (dutyErr) {
+        res.status(500).json({ error: dutyErr.message });
+        return;
+    }
+
+    const gateDutyKeys = new Set(
+        (dutyRows || []).map(
+            (r: any) => `${r.day_of_week}:${r.prefect_id}`
+        )
+    );
 
     let query = supabase
         .from("attendance_records")
@@ -996,13 +1041,21 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
     }
 
     // Filter to house prefects only
-    const prefectRecords = (records || []).filter((row: any) => pinSet.has(row.pin));
+    const prefectRecords = (records || []).filter((row: any) =>
+        prefectByPin.has(row.pin)
+    );
 
     // Enrich with user names from the in-memory cache
     res.json({
         count: prefectRecords.length,
+        morningSigninTime,
         events: prefectRecords.map((row: any) => {
             const user = users.get(row.pin);
+            const prefect = prefectByPin.get(row.pin)!;
+            const dow = dayOfWeekForDate(row.date);
+            const hasGateAssignment = gateDutyKeys.has(
+                `${dow}:${prefect.id}`
+            );
             return {
                 pin: row.pin,
                 name: row.name || user?.Name || null,
@@ -1011,9 +1064,14 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
                 verifyMode: row.verify_mode,
                 verifyMethod: getVerificationMethod(row.verify_mode),
                 workCode: row.work_code || null,
-                deviceSN: row.device_sn
+                deviceSN: row.device_sn,
+                late: isMorningScanLate(
+                    row.time,
+                    morningSigninTime,
+                    hasGateAssignment
+                ),
             };
-        })
+        }),
     });
 });
 
@@ -1143,9 +1201,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
     // only stores Mon–Fri (1–5). Loaded before slots so morning late
     // can use the gate-duty vs 07:00 cutoff.
-    const [y, m, d] = date.split("-").map(Number);
-    const jsDow = new Date(y, m - 1, d).getDay(); // 0 = Sun
-    const dayOfWeek = jsDow === 0 ? 7 : jsDow;
+    const dayOfWeek = dayOfWeekForDate(date);
 
     const gateAssignmentByPrefect = new Map<number, string>();
     if (dayOfWeek >= 1 && dayOfWeek <= 5) {
@@ -1200,7 +1256,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
             registered: !!prefect.registered,
             time: row.time,
             late: slot === "morning"
-                ? row.time > morningLateThreshold(morningSigninTime, hasGateAssignment)
+                ? isMorningScanLate(row.time, morningSigninTime, hasGateAssignment)
                 : false,
         });
     }
