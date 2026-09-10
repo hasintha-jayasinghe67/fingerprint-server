@@ -5,10 +5,13 @@
 -- Idempotent: safe to run multiple times against an existing DB.
 --
 -- Tables:
---   prefects            House prefects (name, class, code, PIN)
+--   prefects            House prefects (name, class, code, PIN, batch)
+--   batches             Groups of house prefects with a morning
+--                       sign-in time and optional Extended flag
 --   attendance_records  Raw fingerprint/attendance events pushed by
 --                       the ZKTeco K40 Pro via ADMS
---   settings            Key/value app settings (morning sign-in time)
+--   settings            Key/value app settings (legacy; morning times
+--                       now live on batches)
 --   gate_attendance     Saved gate-attendance statuses per prefect
 --                       per date (Present / Absent / Late / EG / ES /
 --                       Traitor / To be marked)
@@ -38,6 +41,28 @@ CREATE TABLE IF NOT EXISTS prefects (
 ALTER TABLE prefects ADD COLUMN IF NOT EXISTS class TEXT;
 
 -- -----------------------------------------------------------
+-- batches
+-- -----------------------------------------------------------
+-- Groups of house prefects. Each batch has its own morning
+-- sign-in deadline. When `extended` is true, members must meet
+-- that deadline even on days with no gate assignment.
+-- A prefect belongs to at most one batch (prefects.batch_id).
+
+CREATE TABLE IF NOT EXISTS batches (
+    id                   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    morning_signin_time  TEXT NOT NULL DEFAULT '07:30',
+    extended             BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Prefects → batch (nullable; ON DELETE SET NULL clears membership).
+ALTER TABLE prefects ADD COLUMN IF NOT EXISTS batch_id BIGINT
+    REFERENCES batches(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_prefects_batch ON prefects(batch_id);
+
+-- -----------------------------------------------------------
 -- attendance_records
 -- -----------------------------------------------------------
 -- Raw sign-in events pushed by the device. The three daily
@@ -63,20 +88,15 @@ CREATE INDEX IF NOT EXISTS idx_attendance_pin  ON attendance_records(pin);
 -- -----------------------------------------------------------
 -- settings
 -- -----------------------------------------------------------
--- App-wide key/value settings.
---   'morning_signin_time' – late cutoff 'HH:MM' for prefects assigned
---     a gate that day. Prefects with no gate assignment are late after
---     07:00 instead. Changeable from the web app because it changes often.
+-- App-wide key/value settings (legacy table). Morning sign-in
+-- deadlines now live on `batches.morning_signin_time`. The old
+-- `morning_signin_time` key is unused by the app.
 
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
-INSERT INTO settings (key, value)
-VALUES ('morning_signin_time', '07:30')
-ON CONFLICT (key) DO NOTHING;
 
 -- -----------------------------------------------------------
 -- gate_attendance
@@ -133,12 +153,16 @@ CREATE INDEX IF NOT EXISTS idx_gate_sheet_prefect ON gate_sheet(prefect_id);
 -- if you later switch to the anon key for the frontend.
 
 ALTER TABLE prefects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE batches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE attendance_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gate_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gate_sheet ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "Allow all for service_role" ON prefects
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON batches
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON attendance_records

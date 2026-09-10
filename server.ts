@@ -218,8 +218,9 @@ function parseKeyValueFields(line: string): Record<string, string> {
  *   1:30    – anyone who scans at/past 1:20pm (13:20) falls under the 1:30 sign-in
  *
  * Morning late rules:
- *   - Gate-assigned that day → late after settings `morning_signin_time`
- *   - Not assigned a gate that day → late after 07:00
+ *   - In a batch + extended → late after that batch's morning_signin_time
+ *   - In a batch + gate-assigned that day → late after that batch's time
+ *   - Otherwise (no batch, or batch not extended and no gate) → late after 07:00
  *
  * Times are zero-padded 'HH:MM:SS' strings from the device (Sri Lanka time),
  * so plain lexicographic comparison is correct.
@@ -227,10 +228,17 @@ function parseKeyValueFields(line: string): Record<string, string> {
 
 const SECOND_SLOT_AT = "11:00:00";
 const THIRD_SLOT_AT = "13:20:00";
-/** Morning late cutoff for prefects with no gate duty that day. */
+/** Morning late cutoff when batch time does not apply. */
 const NON_GATE_MORNING_THRESHOLD = "07:00:00";
 
+const TIME_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
 type SignInSlot = "morning" | "second" | "third";
+
+type BatchLateInfo = {
+    morningSigninTime: string;
+    extended: boolean;
+};
 
 function classifySignInSlot(time: string): SignInSlot {
     const t = String(time || "00:00:00");
@@ -245,14 +253,20 @@ function morningThreshold(morningSigninTime: string): string {
     return t.length === 5 ? `${t}:00` : t;
 }
 
-/** Late cutoff for a morning scan: settings time if on gate duty, else 07:00. */
+/**
+ * Late cutoff for a morning scan.
+ * Batch time applies when the batch is extended, or the prefect has gate
+ * duty that day. Unbatched prefects (and non-extended without gate) use 07:00.
+ */
 function morningLateThreshold(
-    morningSigninTime: string,
-    hasGateAssignment: boolean
+    hasGateAssignment: boolean,
+    batch: BatchLateInfo | null
 ): string {
-    return hasGateAssignment
-        ? morningThreshold(morningSigninTime)
-        : NON_GATE_MORNING_THRESHOLD;
+    if (!batch) return NON_GATE_MORNING_THRESHOLD;
+    if (batch.extended || hasGateAssignment) {
+        return morningThreshold(batch.morningSigninTime);
+    }
+    return NON_GATE_MORNING_THRESHOLD;
 }
 
 /** Calendar weekday 1=Mon ... 7=Sun for a 'YYYY-MM-DD' date (local). */
@@ -262,32 +276,122 @@ function dayOfWeekForDate(date: string): number {
     return jsDow === 0 ? 7 : jsDow;
 }
 
-/**
- * Whether a morning-slot scan is late.
- * Gate-assigned that day → after settings time; otherwise → after 07:00.
- */
+/** Whether a morning-slot scan is late under the batch / gate rules. */
 function isMorningScanLate(
     time: string,
-    morningSigninTime: string,
-    hasGateAssignment: boolean
+    hasGateAssignment: boolean,
+    batch: BatchLateInfo | null
 ): boolean {
     const t = String(time || "00:00:00");
     if (classifySignInSlot(t) !== "morning") return false;
-    return t > morningLateThreshold(morningSigninTime, hasGateAssignment);
+    return t > morningLateThreshold(hasGateAssignment, batch);
 }
 
-// ---------------------------------------------------------
-// Settings helpers
-// ---------------------------------------------------------
+/** Load all batches keyed by id for late-cutoff lookups. */
+async function loadBatchMap(): Promise<Map<number, BatchLateInfo>> {
+    const { data, error } = await supabase
+        .from("batches")
+        .select("id, morning_signin_time, extended");
 
-async function getSetting(key: string): Promise<string | null> {
-    const { data } = await supabase
-        .from("settings")
-        .select("value")
-        .eq("key", key)
+    const map = new Map<number, BatchLateInfo>();
+    if (error || !data) return map;
+
+    for (const row of data) {
+        map.set(row.id, {
+            morningSigninTime: row.morning_signin_time || "07:30",
+            extended: !!row.extended,
+        });
+    }
+    return map;
+}
+
+function batchForPrefect(
+    prefect: { batch_id?: number | null },
+    batchMap: Map<number, BatchLateInfo>
+): BatchLateInfo | null {
+    const id = prefect.batch_id;
+    if (id == null) return null;
+    return batchMap.get(id) ?? null;
+}
+
+/** Normalize and validate a list of prefect ids from a request body. */
+function parsePrefectIds(raw: unknown): number[] | null {
+    if (!Array.isArray(raw)) return null;
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    for (const item of raw) {
+        const n = Number(item);
+        if (!Number.isInteger(n) || n <= 0 || seen.has(n)) continue;
+        seen.add(n);
+        ids.push(n);
+    }
+    return ids;
+}
+
+/**
+ * Assign prefects exclusively to a batch: clear batch_id for anyone
+ * currently in this batch but not in prefectIds, then set batch_id for
+ * the new member set (moving them off any other batch).
+ */
+async function setBatchMembers(
+    batchId: number,
+    prefectIds: number[]
+): Promise<string | null> {
+    if (prefectIds.length > 0) {
+        const { data: found, error: findErr } = await supabase
+            .from("prefects")
+            .select("id")
+            .in("id", prefectIds);
+        if (findErr) return findErr.message;
+        if ((found || []).length !== prefectIds.length) {
+            return "One or more prefect ids were not found";
+        }
+    }
+
+    const { error: clearErr } = await supabase
+        .from("prefects")
+        .update({ batch_id: null })
+        .eq("batch_id", batchId);
+    if (clearErr) return clearErr.message;
+
+    if (prefectIds.length === 0) return null;
+
+    const { error: assignErr } = await supabase
+        .from("prefects")
+        .update({ batch_id: batchId })
+        .in("id", prefectIds);
+    if (assignErr) return assignErr.message;
+
+    return null;
+}
+
+async function fetchBatchWithMembers(batchId: number): Promise<any | null> {
+    const { data: batch, error } = await supabase
+        .from("batches")
+        .select("*")
+        .eq("id", batchId)
         .maybeSingle();
+    if (error || !batch) return null;
 
-    return data?.value ?? null;
+    const { data: members } = await supabase
+        .from("prefects")
+        .select("id, name, class, code, pin, registered, batch_id, created_at")
+        .eq("batch_id", batchId)
+        .order("name", { ascending: true });
+
+    return serializeBatch(batch, members || []);
+}
+
+function serializeBatch(batch: any, members: any[] = []) {
+    return {
+        id: batch.id,
+        name: batch.name,
+        morningSigninTime: batch.morning_signin_time,
+        extended: !!batch.extended,
+        createdAt: batch.created_at,
+        members,
+        memberCount: members.length,
+    };
 }
 
 // ---------------------------------------------------------
@@ -980,20 +1084,20 @@ app.get("/api/debug/device-results", (_req: Request, res: Response) => {
  *   ?date=YYYY-MM-DD  – filter to a specific day (Sri Lankan time)
  *   ?pin=NNNN         – filter to a specific user PIN
  *
- * Each event includes `late` for morning scans (gate-duty uses settings
- * time; no gate assignment → late after 07:00).
+ * Each event includes `late` for morning scans (batch + gate / extended rules;
+ * otherwise late after 07:00).
  */
 app.get("/api/attendance", async (req: Request, res: Response) => {
     const dateFilter = String(req.query.date || "");
     const pinFilter = String(req.query.pin || "");
 
-    const morningSigninTime = (await getSetting("morning_signin_time")) || "07:30";
+    const batchMap = await loadBatchMap();
 
     // Fetch prefects so we only return house prefect attendance and can
-    // resolve gate-duty late cutoffs by prefect id.
+    // resolve batch / gate-duty late cutoffs by prefect id.
     const { data: prefectRows, error: prefectErr } = await supabase
         .from("prefects")
-        .select("id, pin");
+        .select("id, pin, batch_id");
 
     if (prefectErr) {
         res.status(500).json({ error: prefectErr.message });
@@ -1048,7 +1152,6 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
     // Enrich with user names from the in-memory cache
     res.json({
         count: prefectRecords.length,
-        morningSigninTime,
         events: prefectRecords.map((row: any) => {
             const user = users.get(row.pin);
             const prefect = prefectByPin.get(row.pin)!;
@@ -1067,8 +1170,8 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
                 deviceSN: row.device_sn,
                 late: isMorningScanLate(
                     row.time,
-                    morningSigninTime,
-                    hasGateAssignment
+                    hasGateAssignment,
+                    batchForPrefect(prefect, batchMap)
                 ),
             };
         }),
@@ -1171,8 +1274,7 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
  *   - gate:  all prefects with saved status (or null), gateAssignment
  *            (MG/PG/PBG for this weekday), signedIn, and gateSaved
  *   - dayOfWeek: 1=Mon ... 7=Sun for this date
- *   - morningSigninTime: late cutoff for gate-duty prefects ('HH:MM');
- *     prefects with no gate that day are late after 07:00 instead
+ *   - batches: id/name/morningSigninTime/extended for UI copy
  */
 app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     const date = String(req.params.date || "");
@@ -1182,7 +1284,12 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         return;
     }
 
-    const morningSigninTime = (await getSetting("morning_signin_time")) || "07:30";
+    const batchMap = await loadBatchMap();
+
+    const { data: batchRows } = await supabase
+        .from("batches")
+        .select("id, name, morning_signin_time, extended")
+        .order("name", { ascending: true });
 
     // Fetch all prefects (gate list shows every prefect, sorted by name)
     const { data: prefectRows, error: prefectErr } = await supabase
@@ -1200,7 +1307,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
 
     // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
     // only stores Mon–Fri (1–5). Loaded before slots so morning late
-    // can use the gate-duty vs 07:00 cutoff.
+    // can use the batch / gate-duty vs 07:00 cutoff.
     const dayOfWeek = dayOfWeekForDate(date);
 
     const gateAssignmentByPrefect = new Map<number, string>();
@@ -1248,15 +1355,17 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         seen[slot].add(row.pin);
 
         const hasGateAssignment = gateAssignmentByPrefect.has(prefect.id);
+        const batch = batchForPrefect(prefect, batchMap);
         slots[slot].push({
             pin: row.pin,
             name: row.name || prefect.name || `User ${row.pin}`,
             class: prefect.class || null,
             code: prefect.code || null,
             registered: !!prefect.registered,
+            batchId: prefect.batch_id ?? null,
             time: row.time,
             late: slot === "morning"
-                ? isMorningScanLate(row.time, morningSigninTime, hasGateAssignment)
+                ? isMorningScanLate(row.time, hasGateAssignment, batch)
                 : false,
         });
     }
@@ -1298,6 +1407,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         class: p.class || null,
         code: p.code || null,
         registered: !!p.registered,
+        batchId: p.batch_id ?? null,
         status: gateByPrefect.get(p.id)?.status || null,
         // Used by the web app as the pre-filled mark for unsaved days.
         // Latecomers default to Late; everyone else starts as "To be marked"
@@ -1311,7 +1421,12 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
 
     res.json({
         date,
-        morningSigninTime,
+        batches: (batchRows || []).map((b: any) => ({
+            id: b.id,
+            name: b.name,
+            morningSigninTime: b.morning_signin_time,
+            extended: !!b.extended,
+        })),
         gateSaved,
         dayOfWeek,
         gateEntries,
@@ -1322,26 +1437,27 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
 /**
  * GET /api/settings
  *
- * Returns app settings. Currently only the morning sign-in time.
+ * Returns batch morning sign-in times (the only configurable cutoffs).
  */
 app.get("/api/settings", async (_req: Request, res: Response) => {
     const { data, error } = await supabase
-        .from("settings")
-        .select("key, value");
+        .from("batches")
+        .select("id, name, morning_signin_time, extended")
+        .order("name", { ascending: true });
 
     if (error) {
         res.status(500).json({ error: error.message });
         return;
     }
 
-    const map: Record<string, string> = {};
-    for (const row of data || []) {
-        map[row.key] = row.value;
-    }
-
     res.json({
         settings: {
-            morningSigninTime: map.morning_signin_time || "07:30",
+            batches: (data || []).map((b: any) => ({
+                id: b.id,
+                name: b.name,
+                morningSigninTime: b.morning_signin_time,
+                extended: !!b.extended,
+            })),
         },
     });
 });
@@ -1349,33 +1465,64 @@ app.get("/api/settings", async (_req: Request, res: Response) => {
 /**
  * PUT /api/settings
  *
- * Update app settings. Body: { morningSigninTime: "HH:MM" }
+ * Update batch morning sign-in times.
+ * Body: { batches: [{ id: number, morningSigninTime: "HH:MM" }] }
  */
 app.put("/api/settings", async (req: Request, res: Response) => {
-    const morningSigninTime = String(req.body?.morningSigninTime || "").trim();
+    const items: any[] = Array.isArray(req.body?.batches) ? req.body.batches : [];
 
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(morningSigninTime)) {
-        res.status(400).json({ error: "morningSigninTime must be in HH:MM (24-hour) format" });
+    if (items.length === 0) {
+        res.status(400).json({ error: "batches is required (non-empty array)" });
         return;
     }
 
-    const { error } = await supabase
-        .from("settings")
-        .upsert(
-            {
-                key: "morning_signin_time",
-                value: morningSigninTime,
-                updated_at: new Date().toISOString(),
-            },
-            { onConflict: "key" }
-        );
+    for (const item of items) {
+        const id = Number(item?.id);
+        const morningSigninTime = String(item?.morningSigninTime || "").trim();
 
-    if (error) {
-        res.status(500).json({ error: error.message });
+        if (!Number.isInteger(id) || id <= 0) {
+            res.status(400).json({ error: "Each batch entry needs a valid id" });
+            return;
+        }
+        if (!TIME_HHMM_RE.test(morningSigninTime)) {
+            res.status(400).json({
+                error: "morningSigninTime must be in HH:MM (24-hour) format",
+            });
+            return;
+        }
+
+        const { error } = await supabase
+            .from("batches")
+            .update({ morning_signin_time: morningSigninTime })
+            .eq("id", id);
+
+        if (error) {
+            res.status(500).json({ error: error.message });
+            return;
+        }
+    }
+
+    const { data, error: listErr } = await supabase
+        .from("batches")
+        .select("id, name, morning_signin_time, extended")
+        .order("name", { ascending: true });
+
+    if (listErr) {
+        res.status(500).json({ error: listErr.message });
         return;
     }
 
-    res.json({ success: true, settings: { morningSigninTime } });
+    res.json({
+        success: true,
+        settings: {
+            batches: (data || []).map((b: any) => ({
+                id: b.id,
+                name: b.name,
+                morningSigninTime: b.morning_signin_time,
+                extended: !!b.extended,
+            })),
+        },
+    });
 });
 
 /**
@@ -1652,6 +1799,223 @@ app.get("/api/users", (_req: Request, res: Response) => {
             card: u.Card || null
         }))
     });
+});
+
+/**
+ * GET /api/batches
+ *
+ * Returns all batches with their member prefects.
+ */
+app.get("/api/batches", async (_req: Request, res: Response) => {
+    const { data: batches, error } = await supabase
+        .from("batches")
+        .select("*")
+        .order("name", { ascending: true });
+
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+
+    const { data: prefects, error: prefErr } = await supabase
+        .from("prefects")
+        .select("id, name, class, code, pin, registered, batch_id, created_at")
+        .not("batch_id", "is", null)
+        .order("name", { ascending: true });
+
+    if (prefErr) {
+        res.status(500).json({ error: prefErr.message });
+        return;
+    }
+
+    const membersByBatch = new Map<number, any[]>();
+    for (const p of prefects || []) {
+        const list = membersByBatch.get(p.batch_id) || [];
+        list.push(p);
+        membersByBatch.set(p.batch_id, list);
+    }
+
+    const result = (batches || []).map((b: any) =>
+        serializeBatch(b, membersByBatch.get(b.id) || [])
+    );
+
+    res.json({ count: result.length, batches: result });
+});
+
+/**
+ * GET /api/batches/:id
+ */
+app.get("/api/batches/:id", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid batch id" });
+        return;
+    }
+
+    const batch = await fetchBatchWithMembers(id);
+    if (!batch) {
+        res.status(404).json({ error: "Batch not found" });
+        return;
+    }
+
+    res.json({ batch });
+});
+
+/**
+ * POST /api/batches
+ *
+ * Create a batch.
+ * Body: { name, morningSigninTime?, prefectIds?, extended? }
+ */
+app.post("/api/batches", async (req: Request, res: Response) => {
+    const name = String(req.body?.name || "").trim();
+    const morningSigninTime = String(
+        req.body?.morningSigninTime || "07:30"
+    ).trim();
+    const extended = req.body?.extended === true;
+    const prefectIds = parsePrefectIds(req.body?.prefectIds ?? []);
+
+    if (!name) {
+        res.status(400).json({ error: "Name is required" });
+        return;
+    }
+    if (!TIME_HHMM_RE.test(morningSigninTime)) {
+        res.status(400).json({
+            error: "morningSigninTime must be in HH:MM (24-hour) format",
+        });
+        return;
+    }
+    if (prefectIds === null) {
+        res.status(400).json({ error: "prefectIds must be an array of ids" });
+        return;
+    }
+
+    const { data: created, error } = await supabase
+        .from("batches")
+        .insert({
+            name,
+            morning_signin_time: morningSigninTime,
+            extended,
+        })
+        .select()
+        .single();
+
+    if (error || !created) {
+        res.status(500).json({ error: error?.message || "Failed to create batch" });
+        return;
+    }
+
+    const memberErr = await setBatchMembers(created.id, prefectIds);
+    if (memberErr) {
+        await supabase.from("batches").delete().eq("id", created.id);
+        res.status(400).json({ error: memberErr });
+        return;
+    }
+
+    const batch = await fetchBatchWithMembers(created.id);
+    res.status(201).json({ batch });
+});
+
+/**
+ * PUT /api/batches/:id
+ *
+ * Update name, morningSigninTime, extended, and/or prefectIds.
+ */
+app.put("/api/batches/:id", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid batch id" });
+        return;
+    }
+
+    const { data: existing, error: findErr } = await supabase
+        .from("batches")
+        .select("*")
+        .eq("id", id)
+        .maybeSingle();
+
+    if (findErr) {
+        res.status(500).json({ error: findErr.message });
+        return;
+    }
+    if (!existing) {
+        res.status(404).json({ error: "Batch not found" });
+        return;
+    }
+
+    const updates: Record<string, any> = {};
+
+    if (req.body?.name !== undefined) {
+        const name = String(req.body.name || "").trim();
+        if (!name) {
+            res.status(400).json({ error: "Name is required" });
+            return;
+        }
+        updates.name = name;
+    }
+
+    if (req.body?.morningSigninTime !== undefined) {
+        const morningSigninTime = String(req.body.morningSigninTime || "").trim();
+        if (!TIME_HHMM_RE.test(morningSigninTime)) {
+            res.status(400).json({
+                error: "morningSigninTime must be in HH:MM (24-hour) format",
+            });
+            return;
+        }
+        updates.morning_signin_time = morningSigninTime;
+    }
+
+    if (req.body?.extended !== undefined) {
+        updates.extended = req.body.extended === true;
+    }
+
+    if (Object.keys(updates).length > 0) {
+        const { error: updErr } = await supabase
+            .from("batches")
+            .update(updates)
+            .eq("id", id);
+        if (updErr) {
+            res.status(500).json({ error: updErr.message });
+            return;
+        }
+    }
+
+    if (req.body?.prefectIds !== undefined) {
+        const prefectIds = parsePrefectIds(req.body.prefectIds);
+        if (prefectIds === null) {
+            res.status(400).json({ error: "prefectIds must be an array of ids" });
+            return;
+        }
+        const memberErr = await setBatchMembers(id, prefectIds);
+        if (memberErr) {
+            res.status(400).json({ error: memberErr });
+            return;
+        }
+    }
+
+    const batch = await fetchBatchWithMembers(id);
+    res.json({ batch });
+});
+
+/**
+ * DELETE /api/batches/:id
+ *
+ * Deletes the batch; members' batch_id is cleared via ON DELETE SET NULL.
+ */
+app.delete("/api/batches/:id", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid batch id" });
+        return;
+    }
+
+    const { error } = await supabase.from("batches").delete().eq("id", id);
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+
+    res.json({ success: true });
 });
 
 /**
