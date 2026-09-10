@@ -64,10 +64,9 @@ CREATE INDEX IF NOT EXISTS idx_attendance_pin  ON attendance_records(pin);
 -- settings
 -- -----------------------------------------------------------
 -- App-wide key/value settings.
---   'morning_signin_time' – target morning sign-in time 'HH:MM'.
---     Latecomers for the morning sign-in are anyone whose morning
---     scan is AFTER this time. Changeable from the web app because
---     it changes often.
+--   'morning_signin_time' – late cutoff 'HH:MM' for prefects assigned
+--     a gate that day. Prefects with no gate assignment are late after
+--     07:00 instead. Changeable from the web app because it changes often.
 
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,

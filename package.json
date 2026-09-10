@@ -10,7 +10,9 @@
     "start": "tsx server.ts",
     "dev": "tsx watch server.ts",
     "test": "echo \"Error: no test specified\" && exit 1",
-    "build": "tsc"
+    "build": "tsc",
+    "seed:dummy": "tsx scripts/dummy-attendance.ts seed",
+    "cleanup:dummy": "tsx scripts/dummy-attendance.ts cleanup"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.112.4",

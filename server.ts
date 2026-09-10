@@ -213,9 +213,13 @@ function parseKeyValueFields(line: string): Record<string, string> {
 
 /**
  * The three daily sign-in slots:
- *   morning – any scan before 11:00 (target time is configurable)
+ *   morning – any scan before 11:00 (target time depends on gate duty)
  *   11:15   – anyone who scans at/past 11:00 falls under the 11:15 sign-in
  *   1:30    – anyone who scans at/past 1:20pm (13:20) falls under the 1:30 sign-in
+ *
+ * Morning late rules:
+ *   - Gate-assigned that day → late after settings `morning_signin_time`
+ *   - Not assigned a gate that day → late after 07:00
  *
  * Times are zero-padded 'HH:MM:SS' strings from the device (Sri Lanka time),
  * so plain lexicographic comparison is correct.
@@ -223,6 +227,8 @@ function parseKeyValueFields(line: string): Record<string, string> {
 
 const SECOND_SLOT_AT = "11:00:00";
 const THIRD_SLOT_AT = "13:20:00";
+/** Morning late cutoff for prefects with no gate duty that day. */
+const NON_GATE_MORNING_THRESHOLD = "07:00:00";
 
 type SignInSlot = "morning" | "second" | "third";
 
@@ -237,6 +243,16 @@ function morningThreshold(morningSigninTime: string): string {
     const t = String(morningSigninTime || "07:30").trim();
     // "07:30" -> "07:30:00"
     return t.length === 5 ? `${t}:00` : t;
+}
+
+/** Late cutoff for a morning scan: settings time if on gate duty, else 07:00. */
+function morningLateThreshold(
+    morningSigninTime: string,
+    hasGateAssignment: boolean
+): string {
+    return hasGateAssignment
+        ? morningThreshold(morningSigninTime)
+        : NON_GATE_MORNING_THRESHOLD;
 }
 
 // ---------------------------------------------------------
@@ -1097,7 +1113,8 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
  *   - gate:  all prefects with saved status (or null), gateAssignment
  *            (MG/PG/PBG for this weekday), signedIn, and gateSaved
  *   - dayOfWeek: 1=Mon ... 7=Sun for this date
- *   - morningSigninTime: the configured morning sign-in time ('HH:MM')
+ *   - morningSigninTime: late cutoff for gate-duty prefects ('HH:MM');
+ *     prefects with no gate that day are late after 07:00 instead
  */
 app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     const date = String(req.params.date || "");
@@ -1122,6 +1139,30 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
 
     const prefects = prefectRows || [];
     const prefectByPin = new Map(prefects.map((p: any) => [p.pin, p]));
+
+    // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
+    // only stores Mon–Fri (1–5). Loaded before slots so morning late
+    // can use the gate-duty vs 07:00 cutoff.
+    const [y, m, d] = date.split("-").map(Number);
+    const jsDow = new Date(y, m - 1, d).getDay(); // 0 = Sun
+    const dayOfWeek = jsDow === 0 ? 7 : jsDow;
+
+    const gateAssignmentByPrefect = new Map<number, string>();
+    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
+        const { data: dutyRows, error: dutyErr } = await supabase
+            .from("gate_sheet")
+            .select("prefect_id, assignment")
+            .eq("day_of_week", dayOfWeek);
+
+        if (dutyErr) {
+            res.status(500).json({ error: dutyErr.message });
+            return;
+        }
+
+        for (const row of dutyRows || []) {
+            gateAssignmentByPrefect.set(row.prefect_id, row.assignment);
+        }
+    }
 
     // Fetch all records for this date (ascending so the earliest scan wins per slot)
     const { data: rows, error: recErr } = await supabase
@@ -1150,6 +1191,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         if (seen[slot].has(row.pin)) continue; // one sign-in per slot per prefect
         seen[slot].add(row.pin);
 
+        const hasGateAssignment = gateAssignmentByPrefect.has(prefect.id);
         slots[slot].push({
             pin: row.pin,
             name: row.name || prefect.name || `User ${row.pin}`,
@@ -1158,7 +1200,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
             registered: !!prefect.registered,
             time: row.time,
             late: slot === "morning"
-                ? row.time > morningThreshold(morningSigninTime)
+                ? row.time > morningLateThreshold(morningSigninTime, hasGateAssignment)
                 : false,
         });
     }
@@ -1192,29 +1234,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         ...slots.second.map((e: any) => e.pin),
         ...slots.third.map((e: any) => e.pin),
     ]);
-
-    // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
-    // only stores Mon–Fri (1–5).
-    const [y, m, d] = date.split("-").map(Number);
-    const jsDow = new Date(y, m - 1, d).getDay(); // 0 = Sun
-    const dayOfWeek = jsDow === 0 ? 7 : jsDow;
-
-    const gateAssignmentByPrefect = new Map<number, string>();
-    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
-        const { data: dutyRows, error: dutyErr } = await supabase
-            .from("gate_sheet")
-            .select("prefect_id, assignment")
-            .eq("day_of_week", dayOfWeek);
-
-        if (dutyErr) {
-            res.status(500).json({ error: dutyErr.message });
-            return;
-        }
-
-        for (const row of dutyRows || []) {
-            gateAssignmentByPrefect.set(row.prefect_id, row.assignment);
-        }
-    }
 
     const gateEntries = prefects.map((p: any) => ({
         prefectId: p.id,
