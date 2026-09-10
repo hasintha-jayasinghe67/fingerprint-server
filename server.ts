@@ -2474,6 +2474,16 @@ app.all("/{*splat}", (req: Request, res: Response) => {
     console.log("Headers:", req.headers);
     console.log("Body   :", req.body);
 
+    // Frontend /api/* clients always expect JSON. Returning plain "OK"
+    // here makes browsers throw: Unexpected token 'O', "OK" is not valid JSON.
+    // ADMS device traffic still gets text/plain "OK".
+    if (req.path.startsWith("/api/") || req.originalUrl.startsWith("/api/")) {
+        res.status(404).json({
+            error: `Unknown API route: ${req.method} ${req.path}`,
+        });
+        return;
+    }
+
     res.type("text/plain");
     res.send("OK");
 });
