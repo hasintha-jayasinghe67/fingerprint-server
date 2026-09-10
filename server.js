@@ -1124,7 +1124,7 @@ app.delete("/api/batches/:id", async (req, res) => {
   res.json({ success: true });
 });
 app.get("/api/prefects", async (_req, res) => {
-  const { data: rows, error } = await supabase.from("prefects").select("*").order("id", { ascending: false });
+  const { data: rows, error } = await supabase.from("prefects").select("*").order("name", { ascending: true });
   if (error) {
     res.status(500).json({ error: error.message });
     return;

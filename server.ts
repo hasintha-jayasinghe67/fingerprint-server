@@ -2027,7 +2027,7 @@ app.get("/api/prefects", async (_req: Request, res: Response) => {
     const { data: rows, error } = await supabase
         .from("prefects")
         .select("*")
-        .order("id", { ascending: false });
+        .order("name", { ascending: true });
 
     if (error) {
         res.status(500).json({ error: error.message });
