@@ -50,6 +50,8 @@ app.use((req, res, next) => {
 const users = /* @__PURE__ */ new Map();
 const devices = /* @__PURE__ */ new Map();
 const commandQueues = /* @__PURE__ */ new Map();
+const PENDING_DEVICE_DELETES_KEY = "pending_device_deletes";
+const pendingDeviceDeletes = /* @__PURE__ */ new Set();
 let commandIdCounter = 0;
 let smsIdCounter = 0;
 const deviceCommandResults = [];
@@ -460,9 +462,81 @@ function queueCommand(deviceSN, command) {
   console.log("Device :", deviceSN);
   console.log("Command:", command);
 }
+async function persistPendingDeviceDeletes() {
+  const value = JSON.stringify([...pendingDeviceDeletes]);
+  const { error } = await supabase.from("settings").upsert({
+    key: PENDING_DEVICE_DELETES_KEY,
+    value,
+    updated_at: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  if (error) {
+    console.error("Failed to persist pending device deletes:", error.message);
+  }
+}
+async function loadPendingDeviceDeletes() {
+  const { data, error } = await supabase.from("settings").select("value").eq("key", PENDING_DEVICE_DELETES_KEY).maybeSingle();
+  if (error) {
+    console.error("Failed to load pending device deletes:", error.message);
+    return;
+  }
+  if (!data?.value) return;
+  try {
+    const pins = JSON.parse(data.value);
+    if (!Array.isArray(pins)) return;
+    for (const pin of pins) {
+      if (pin != null && String(pin).trim()) {
+        pendingDeviceDeletes.add(String(pin).trim());
+      }
+    }
+    if (pendingDeviceDeletes.size > 0) {
+      console.log(
+        `Loaded ${pendingDeviceDeletes.size} pending device user delete(s)`
+      );
+    }
+  } catch (err) {
+    console.error("Invalid pending_device_deletes value:", err);
+  }
+}
+function enqueueDeviceUserDelete(deviceSN, pin) {
+  const cmd = `DATA DELETE USERINFO PIN=${pin}`;
+  const queue = commandQueues.get(deviceSN) || [];
+  if (queue.includes(cmd)) return;
+  queueCommand(deviceSN, cmd);
+}
+function removeUserFromDevice(pin) {
+  const normalized = String(pin).trim();
+  if (!normalized) return;
+  pendingDeviceDeletes.add(normalized);
+  void persistPendingDeviceDeletes();
+  const deviceList = Array.from(devices.values());
+  if (deviceList.length === 0) {
+    console.log(
+      `No device online \u2014 pending fingerprint delete for PIN ${normalized}`
+    );
+    return;
+  }
+  for (const device of deviceList) {
+    enqueueDeviceUserDelete(device.serialNumber, normalized);
+  }
+}
+function flushPendingDeviceDeletes(deviceSN) {
+  if (!deviceSN || pendingDeviceDeletes.size === 0) return;
+  for (const pin of pendingDeviceDeletes) {
+    enqueueDeviceUserDelete(deviceSN, pin);
+  }
+}
+function markDeviceDeleteSent(command) {
+  const match = command.match(/^DATA DELETE USERINFO PIN=(\S+)/);
+  if (!match) return;
+  const pin = match[1];
+  if (!pendingDeviceDeletes.delete(pin)) return;
+  void persistPendingDeviceDeletes();
+  console.log(`Pending device delete cleared for PIN ${pin}`);
+}
 app.get("/iclock/getrequest", (req, res) => {
   const sn = String(req.query.SN || "");
   registerDevice(req, sn);
+  flushPendingDeviceDeletes(sn);
   console.log("\n----------------------------------------");
   console.log("DEVICE COMMAND POLL");
   console.log("----------------------------------------");
@@ -475,6 +549,7 @@ app.get("/iclock/getrequest", (req, res) => {
     return;
   }
   const command = queue.shift();
+  markDeviceDeleteSent(command);
   commandIdCounter++;
   const response = `C:${commandIdCounter}:${command}
 `;
@@ -1215,12 +1290,7 @@ app.delete("/api/prefects/:id", async (req, res) => {
     res.status(404).json({ error: "Prefect not found" });
     return;
   }
-  const deviceList = Array.from(devices.values());
-  if (deviceList.length > 0 && prefect.registered) {
-    const deviceSN = deviceList[0].serialNumber;
-    queueCommand(deviceSN, `DATA DELETE USERINFO PIN=${prefect.pin}`);
-    console.log(`Queued delete for PIN ${prefect.pin} on device ${deviceSN}`);
-  }
+  removeUserFromDevice(prefect.pin);
   await supabase.from("prefects").delete().eq("id", id);
   await supabase.from("attendance_records").delete().eq("pin", prefect.pin);
   await supabase.from("gate_attendance").delete().eq("prefect_id", id);
@@ -1231,7 +1301,10 @@ app.delete("/api/prefects/:id", async (req, res) => {
     }
   }
   console.log(`Deleted attendance records for PIN ${prefect.pin}`);
-  res.json({ success: true });
+  res.json({
+    success: true,
+    deviceCleanup: devices.size > 0 ? "queued" : "pending"
+  });
 });
 app.post("/api/prefects/:id/register-device", async (req, res) => {
   const id = Number(req.params.id);
@@ -1286,7 +1359,7 @@ app.post("/api/prefects/:id/unregister-device", async (req, res) => {
     return;
   }
   const deviceSN = deviceList[0].serialNumber;
-  queueCommand(deviceSN, `DATA DELETE USERINFO PIN=${prefect.pin}`);
+  removeUserFromDevice(prefect.pin);
   console.log(`Queued unenroll (DELETE USERINFO) for PIN ${prefect.pin} on device ${deviceSN}`);
   const { error: updateErr } = await supabase.from("prefects").update({ registered: false }).eq("id", id);
   if (updateErr) {
@@ -1406,4 +1479,5 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log("========================================");
   console.log(`Listening on: 0.0.0.0:${PORT}`);
   console.log("");
+  void loadPendingDeviceDeletes();
 });

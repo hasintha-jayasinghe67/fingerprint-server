@@ -117,6 +117,14 @@ const devices = new Map<string, {
 const commandQueues = new Map<string, string[]>();
 
 /**
+ * PINs that must be deleted from the ZKTeco device.
+ * Survives offline devices and server restarts via the settings table.
+ * Cleared once the DELETE USERINFO command is handed to the device.
+ */
+const PENDING_DEVICE_DELETES_KEY = "pending_device_deletes";
+const pendingDeviceDeletes = new Set<string>();
+
+/**
  * Auto-incrementing command ID counter.
  * ZKTeco devices require simple integer IDs.
  */
@@ -955,6 +963,98 @@ function queueCommand(
     console.log("Command:", command);
 }
 
+async function persistPendingDeviceDeletes() {
+    const value = JSON.stringify([...pendingDeviceDeletes]);
+    const { error } = await supabase.from("settings").upsert({
+        key: PENDING_DEVICE_DELETES_KEY,
+        value,
+        updated_at: new Date().toISOString(),
+    });
+    if (error) {
+        console.error("Failed to persist pending device deletes:", error.message);
+    }
+}
+
+async function loadPendingDeviceDeletes() {
+    const { data, error } = await supabase
+        .from("settings")
+        .select("value")
+        .eq("key", PENDING_DEVICE_DELETES_KEY)
+        .maybeSingle();
+
+    if (error) {
+        console.error("Failed to load pending device deletes:", error.message);
+        return;
+    }
+
+    if (!data?.value) return;
+
+    try {
+        const pins = JSON.parse(data.value);
+        if (!Array.isArray(pins)) return;
+        for (const pin of pins) {
+            if (pin != null && String(pin).trim()) {
+                pendingDeviceDeletes.add(String(pin).trim());
+            }
+        }
+        if (pendingDeviceDeletes.size > 0) {
+            console.log(
+                `Loaded ${pendingDeviceDeletes.size} pending device user delete(s)`
+            );
+        }
+    } catch (err) {
+        console.error("Invalid pending_device_deletes value:", err);
+    }
+}
+
+function enqueueDeviceUserDelete(deviceSN: string, pin: string) {
+    const cmd = `DATA DELETE USERINFO PIN=${pin}`;
+    const queue = commandQueues.get(deviceSN) || [];
+    if (queue.includes(cmd)) return;
+    queueCommand(deviceSN, cmd);
+}
+
+/**
+ * Remove a user (and fingerprint templates) from the ZKTeco device.
+ * Always records the PIN as pending so the delete still happens if the
+ * device is offline or the server restarts before the next poll.
+ */
+function removeUserFromDevice(pin: string) {
+    const normalized = String(pin).trim();
+    if (!normalized) return;
+
+    pendingDeviceDeletes.add(normalized);
+    void persistPendingDeviceDeletes();
+
+    const deviceList = Array.from(devices.values());
+    if (deviceList.length === 0) {
+        console.log(
+            `No device online — pending fingerprint delete for PIN ${normalized}`
+        );
+        return;
+    }
+
+    for (const device of deviceList) {
+        enqueueDeviceUserDelete(device.serialNumber, normalized);
+    }
+}
+
+function flushPendingDeviceDeletes(deviceSN: string) {
+    if (!deviceSN || pendingDeviceDeletes.size === 0) return;
+    for (const pin of pendingDeviceDeletes) {
+        enqueueDeviceUserDelete(deviceSN, pin);
+    }
+}
+
+function markDeviceDeleteSent(command: string) {
+    const match = command.match(/^DATA DELETE USERINFO PIN=(\S+)/);
+    if (!match) return;
+    const pin = match[1];
+    if (!pendingDeviceDeletes.delete(pin)) return;
+    void persistPendingDeviceDeletes();
+    console.log(`Pending device delete cleared for PIN ${pin}`);
+}
+
 // ---------------------------------------------------------
 // K40 polls this endpoint for commands
 // ---------------------------------------------------------
@@ -966,6 +1066,10 @@ app.get("/iclock/getrequest", (req: Request, res: Response) => {
     // The device polls this endpoint continuously, so treat a poll as
     // proof the device is alive and reachable.
     registerDevice(req, sn);
+
+    // Re-queue any deletes that were requested while the device was offline
+    // (or before this server process started).
+    flushPendingDeviceDeletes(sn);
 
     console.log("\n----------------------------------------");
     console.log("DEVICE COMMAND POLL");
@@ -996,6 +1100,7 @@ app.get("/iclock/getrequest", (req: Request, res: Response) => {
      */
 
     const command = queue.shift()!;
+    markDeviceDeleteSent(command);
 
     commandIdCounter++;
 
@@ -2159,7 +2264,7 @@ app.put("/api/prefects/:id", async (req: Request, res: Response) => {
 /**
  * DELETE /api/prefects/:id
  *
- * Delete a house prefect.
+ * Delete a house prefect and remove their fingerprint from the device.
  */
 app.delete("/api/prefects/:id", async (req: Request, res: Response) => {
     const id = Number(req.params.id);
@@ -2181,13 +2286,10 @@ app.delete("/api/prefects/:id", async (req: Request, res: Response) => {
         return;
     }
 
-    // Queue a command to remove the user from the ZKTeco device
-    const deviceList = Array.from(devices.values());
-    if (deviceList.length > 0 && prefect.registered) {
-        const deviceSN = deviceList[0].serialNumber;
-        queueCommand(deviceSN, `DATA DELETE USERINFO PIN=${prefect.pin}`);
-        console.log(`Queued delete for PIN ${prefect.pin} on device ${deviceSN}`);
-    }
+    // Always remove the user + fingerprint from the ZKTeco device.
+    // Queued immediately if a device is online; otherwise persisted and
+    // flushed on the next device poll.
+    removeUserFromDevice(prefect.pin);
 
     await supabase
         .from("prefects")
@@ -2221,7 +2323,10 @@ app.delete("/api/prefects/:id", async (req: Request, res: Response) => {
 
     console.log(`Deleted attendance records for PIN ${prefect.pin}`);
 
-    res.json({ success: true });
+    res.json({
+        success: true,
+        deviceCleanup: devices.size > 0 ? "queued" : "pending",
+    });
 });
 
 /**
@@ -2333,7 +2438,7 @@ app.post("/api/prefects/:id/unregister-device", async (req: Request, res: Respon
     const deviceSN = deviceList[0].serialNumber;
 
     // Remove the user (and their fingerprint templates) from the device
-    queueCommand(deviceSN, `DATA DELETE USERINFO PIN=${prefect.pin}`);
+    removeUserFromDevice(prefect.pin);
     console.log(`Queued unenroll (DELETE USERINFO) for PIN ${prefect.pin} on device ${deviceSN}`);
 
     const { error: updateErr } = await supabase
@@ -2561,4 +2666,6 @@ app.listen(PORT, "0.0.0.0", () => {
     console.log("========================================");
     console.log(`Listening on: 0.0.0.0:${PORT}`);
     console.log("");
+
+    void loadPendingDeviceDeletes();
 });
