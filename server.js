@@ -1265,6 +1265,41 @@ Queued device registration for prefect: ${prefect.name} (PIN: ${prefect.pin})`);
     deviceSN
   });
 });
+app.post("/api/prefects/:id/unregister-device", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { data: prefect, error: fetchErr } = await supabase.from("prefects").select("*").eq("id", id).single();
+  if (fetchErr || !prefect) {
+    res.status(404).json({ error: "Prefect not found" });
+    return;
+  }
+  if (!prefect.registered) {
+    res.status(400).json({ error: "Prefect is not enrolled on the device" });
+    return;
+  }
+  const deviceList = Array.from(devices.values());
+  if (deviceList.length === 0) {
+    res.status(503).json({ error: "No ZKTeco device is connected" });
+    return;
+  }
+  const deviceSN = deviceList[0].serialNumber;
+  queueCommand(deviceSN, `DATA DELETE USERINFO PIN=${prefect.pin}`);
+  console.log(`Queued unenroll (DELETE USERINFO) for PIN ${prefect.pin} on device ${deviceSN}`);
+  const { error: updateErr } = await supabase.from("prefects").update({ registered: false }).eq("id", id);
+  if (updateErr) {
+    res.status(500).json({ error: updateErr.message || "Failed to update prefect" });
+    return;
+  }
+  res.json({
+    success: true,
+    message: `Unenroll command queued for device ${deviceSN}. Fingerprint removed for PIN ${prefect.pin}.`,
+    pin: prefect.pin,
+    deviceSN
+  });
+});
 app.post("/api/debug/command", (req, res) => {
   const command = String(req.body?.command || "").trim();
   if (!command) {
