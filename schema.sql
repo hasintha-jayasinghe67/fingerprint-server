@@ -85,6 +85,19 @@ CREATE TABLE IF NOT EXISTS attendance_records (
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance_records(date);
 CREATE INDEX IF NOT EXISTS idx_attendance_pin  ON attendance_records(pin);
 
+-- Deduplicate before the unique index (keeps the lowest id per punch).
+-- Safe to re-run: DELETE affects 0 rows when already clean.
+DELETE FROM attendance_records a
+    USING attendance_records b
+    WHERE a.pin = b.pin
+      AND a.timestamp = b.timestamp
+      AND a.device_sn = b.device_sn
+      AND a.id > b.id;
+
+-- Same punch must not be stored twice when the device re-uploads ATTLOG.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_dedupe
+    ON attendance_records(pin, timestamp, device_sn);
+
 -- -----------------------------------------------------------
 -- settings
 -- -----------------------------------------------------------

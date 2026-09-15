@@ -56,6 +56,9 @@ let commandIdCounter = 0;
 let smsIdCounter = 0;
 const deviceCommandResults = [];
 const attendanceLog = [];
+const deviceAttlogStamps = /* @__PURE__ */ new Map();
+const DEVICE_TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/;
+const SUPABASE_PAGE_SIZE = 1e3;
 async function nextPin() {
   const SKIP_PINS = /* @__PURE__ */ new Set([2]);
   const { data, error } = await supabase.from("prefects").select("pin");
@@ -213,11 +216,12 @@ app.all("/iclock/cdata", async (req, res) => {
     console.log("Type   : Device handshake / information");
     console.log("Body:");
     console.log(req.body);
+    const attlogStamp = await getAttlogStamp(sn);
     res.type("text/plain");
     res.send(
       `GET OPTION FROM: ${sn}
-STAMP=9999
-ATTLOGSTAMP=9999
+STAMP=${attlogStamp}
+ATTLOGSTAMP=${attlogStamp}
 OPERLOGStamp=9999
 ATTPHOTOStamp=9999
 ErrorDelay=30
@@ -231,7 +235,7 @@ TimeZone=330
 Encrypt=None
 0`
     );
-    console.log("Handshake response sent.");
+    console.log("Handshake response sent. ATTLOGSTAMP=", attlogStamp);
     return;
   }
   if (table.toUpperCase() === "ATTLOG") {
@@ -253,11 +257,15 @@ Encrypt=None
 });
 async function handleAttendance(req, res, deviceSN) {
   const body = String(req.body || "");
+  const uploadStamp = String(req.query.Stamp || req.query.stamp || "").trim();
   console.log("\n----------------------------------------");
   console.log("ATTENDANCE EVENT");
   console.log("----------------------------------------");
   console.log("Raw data:");
   console.log(body);
+  if (uploadStamp) {
+    console.log("Stamp  :", uploadStamp);
+  }
   const lines = body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   let processed = 0;
   for (const line of lines) {
@@ -267,10 +275,11 @@ async function handleAttendance(req, res, deviceSN) {
       continue;
     }
     const pin = fields[0].trim();
-    const timestamp = fields[1]?.trim() || "";
+    const deviceTimestamp = fields[1]?.trim() || "";
     const status = fields[2]?.trim() || "";
     const verifyMode = fields[3]?.trim() || "";
     const workCode = fields[4]?.trim() || "";
+    const { timestamp, date: datePart, time: timePart } = resolveAttendanceTimestamp(deviceTimestamp);
     const event = {
       PIN: pin,
       timestamp,
@@ -286,6 +295,9 @@ async function handleAttendance(req, res, deviceSN) {
     console.log("Device SN :", deviceSN);
     console.log("User PIN  :", pin);
     console.log("Timestamp :", timestamp);
+    if (deviceTimestamp && deviceTimestamp !== timestamp) {
+      console.log("Device TS :", deviceTimestamp, "(unparsed; used server time)");
+    }
     console.log("Status    :", status);
     console.log("Verify    :", getVerificationMethod(verifyMode));
     console.log("Work Code :", workCode || "(none)");
@@ -296,21 +308,28 @@ async function handleAttendance(req, res, deviceSN) {
       const { data: prefectRow } = await supabase.from("prefects").select("name").eq("pin", pin).single();
       name = prefectRow?.name || null;
     }
-    const sriLankanTime = getSriLankanTimeString();
-    const datePart = sriLankanTime.split(" ")[0] || "";
-    const timePart = sriLankanTime.split(" ")[1] || "";
-    const { error: insertError } = await supabase.from("attendance_records").insert({
-      pin,
-      name,
-      timestamp: sriLankanTime,
-      date: datePart,
-      time: timePart,
-      status,
-      verify_mode: verifyMode,
-      device_sn: deviceSN
-    });
-    if (insertError) {
-      console.error("Failed to insert attendance record:", insertError.message);
+    const { data: existing } = await supabase.from("attendance_records").select("id").eq("pin", pin).eq("timestamp", timestamp).eq("device_sn", deviceSN).maybeSingle();
+    if (existing) {
+      console.log("Duplicate punch ignored:", pin, timestamp);
+    } else {
+      const { error: insertError } = await supabase.from("attendance_records").insert({
+        pin,
+        name,
+        timestamp,
+        date: datePart,
+        time: timePart,
+        status,
+        verify_mode: verifyMode,
+        device_sn: deviceSN
+      });
+      if (insertError) {
+        const code = insertError.code;
+        if (code === "23505" || /duplicate|unique/i.test(insertError.message)) {
+          console.log("Duplicate punch ignored:", pin, timestamp);
+        } else {
+          console.error("Failed to insert attendance record:", insertError.message);
+        }
+      }
     }
     if (user) {
       console.log("\nUSER INFORMATION");
@@ -329,6 +348,9 @@ async function handleAttendance(req, res, deviceSN) {
       );
     }
     console.log("\n========================================\n");
+  }
+  if (uploadStamp) {
+    await setAttlogStamp(deviceSN, uploadStamp);
   }
   res.type("text/plain");
   res.send(`OK: ${processed}`);
@@ -617,19 +639,23 @@ app.get("/api/attendance", async (req, res) => {
       (r) => `${r.day_of_week}:${r.prefect_id}`
     )
   );
-  let query = supabase.from("attendance_records").select("*").order("timestamp", { ascending: false });
-  if (dateFilter) {
-    query = query.eq("date", dateFilter);
-  }
-  if (pinFilter) {
-    query = query.eq("pin", pinFilter);
-  }
-  const { data: records, error } = await query;
-  if (error) {
-    res.status(500).json({ error: error.message });
+  let records;
+  try {
+    records = await fetchAllRows((from, to) => {
+      let query = supabase.from("attendance_records").select("*").order("timestamp", { ascending: false }).range(from, to);
+      if (dateFilter) {
+        query = query.eq("date", dateFilter);
+      }
+      if (pinFilter) {
+        query = query.eq("pin", pinFilter);
+      }
+      return query;
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
     return;
   }
-  const prefectRecords = (records || []).filter(
+  const prefectRecords = records.filter(
     (row) => prefectByPin.has(row.pin)
   );
   res.json({
@@ -667,13 +693,17 @@ app.get("/api/attendance/dates", async (_req, res) => {
   }
   const pinSet = new Set((prefectRows || []).map((r) => r.pin));
   const idToPin = new Map((prefectRows || []).map((r) => [r.id, r.pin]));
-  const { data: allRecords, error: recErr } = await supabase.from("attendance_records").select("date, pin");
-  if (recErr) {
-    res.status(500).json({ error: recErr.message });
+  let allRecords;
+  try {
+    allRecords = await fetchAllRows(
+      (from, to) => supabase.from("attendance_records").select("date, pin").range(from, to)
+    );
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
     return;
   }
   const dateMap = /* @__PURE__ */ new Map();
-  for (const row of allRecords || []) {
+  for (const row of allRecords) {
     if (!pinSet.has(row.pin)) continue;
     let bucket = dateMap.get(row.date);
     if (!bucket) {
@@ -738,9 +768,13 @@ app.get("/api/attendance/date/:date", async (req, res) => {
       gateAssignmentByPrefect.set(row.prefect_id, row.assignment);
     }
   }
-  const { data: rows, error: recErr } = await supabase.from("attendance_records").select("*").eq("date", date).order("time", { ascending: true });
-  if (recErr) {
-    res.status(500).json({ error: recErr.message });
+  let rows;
+  try {
+    rows = await fetchAllRows(
+      (from, to) => supabase.from("attendance_records").select("*").eq("date", date).order("time", { ascending: true }).range(from, to)
+    );
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
     return;
   }
   const slots = { morning: [], second: [], third: [] };
@@ -749,7 +783,7 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     second: /* @__PURE__ */ new Set(),
     third: /* @__PURE__ */ new Set()
   };
-  for (const row of rows || []) {
+  for (const row of rows) {
     const prefect = prefectByPin.get(row.pin);
     if (!prefect) continue;
     const slot = classifySignInSlot(row.time);
@@ -1394,6 +1428,67 @@ function getSriLankanTimeString() {
   const slDate = new Date(slMs);
   return slDate.toISOString().replace("T", " ").substring(0, 19);
 }
+function resolveAttendanceTimestamp(deviceTimestamp) {
+  const raw = String(deviceTimestamp || "").trim();
+  const match = raw.match(DEVICE_TIMESTAMP_RE);
+  if (match) {
+    return {
+      timestamp: `${match[1]} ${match[2]}`,
+      date: match[1],
+      time: match[2]
+    };
+  }
+  const fallback = getSriLankanTimeString();
+  return {
+    timestamp: fallback,
+    date: fallback.split(" ")[0] || "",
+    time: fallback.split(" ")[1] || ""
+  };
+}
+function attlogStampSettingsKey(sn) {
+  return `adms_attlog_stamp:${sn}`;
+}
+async function getAttlogStamp(sn) {
+  if (!sn) return "0";
+  const cached = deviceAttlogStamps.get(sn);
+  if (cached != null) return cached;
+  const { data, error } = await supabase.from("settings").select("value").eq("key", attlogStampSettingsKey(sn)).maybeSingle();
+  if (error) {
+    console.error("Failed to load ATTLOG stamp:", error.message);
+  }
+  const stamp = data?.value != null && String(data.value).trim() !== "" ? String(data.value).trim() : "0";
+  deviceAttlogStamps.set(sn, stamp);
+  return stamp;
+}
+async function setAttlogStamp(sn, stamp) {
+  const normalized = String(stamp || "").trim();
+  if (!sn || !normalized) return;
+  deviceAttlogStamps.set(sn, normalized);
+  const { error } = await supabase.from("settings").upsert({
+    key: attlogStampSettingsKey(sn),
+    value: normalized,
+    updated_at: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  if (error) {
+    console.error("Failed to persist ATTLOG stamp:", error.message);
+  }
+}
+async function fetchAllRows(runPage) {
+  const all = [];
+  let from = 0;
+  for (; ; ) {
+    const to = from + SUPABASE_PAGE_SIZE - 1;
+    const { data, error } = await runPage(from, to);
+    if (error) {
+      throw new Error(error.message);
+    }
+    const rows = data || [];
+    all.push(...rows);
+    if (rows.length < SUPABASE_PAGE_SIZE) break;
+    from += SUPABASE_PAGE_SIZE;
+  }
+  return all;
+}
 app.post("/api/sms", (req, res) => {
   const message = String(req.body?.message || "").replace(/[\t\r\n\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
   const pin = req.body?.pin ? String(req.body.pin).trim() : null;
@@ -1453,6 +1548,34 @@ app.get("/api/devices", (_req, res) => {
       lastSeen: d.lastSeen.toISOString(),
       ip: d.ip || null
     }))
+  });
+});
+app.post("/api/devices/clear-command-queue", (req, res) => {
+  const sn = req.body?.deviceSN ? String(req.body.deviceSN).trim() : "";
+  let cleared = 0;
+  const devicesCleared = [];
+  if (sn) {
+    const queue = commandQueues.get(sn);
+    cleared = queue?.length ?? 0;
+    commandQueues.delete(sn);
+    devicesCleared.push(sn);
+  } else {
+    for (const [deviceSN, queue] of commandQueues.entries()) {
+      cleared += queue.length;
+      devicesCleared.push(deviceSN);
+    }
+    commandQueues.clear();
+  }
+  console.log("\n----------------------------------------");
+  console.log("CLEAR COMMAND QUEUE");
+  console.log("----------------------------------------");
+  console.log("Devices:", devicesCleared.length ? devicesCleared.join(", ") : "(none)");
+  console.log("Commands removed:", cleared);
+  res.json({
+    success: true,
+    cleared,
+    devices: devicesCleared,
+    message: cleared === 0 ? "Command queue was already empty." : `Cleared ${cleared} queued command(s) for ${devicesCleared.length} device(s).`
   });
 });
 app.all("/{*splat}", (req, res) => {

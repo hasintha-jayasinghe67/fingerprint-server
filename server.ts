@@ -156,6 +156,18 @@ const deviceCommandResults: {
  */
 const attendanceLog: AttendanceEvent[] = [];
 
+/**
+ * Last ATTLOGStamp acknowledged per device SN.
+ * Persisted in `settings` so reconnects only push new punches.
+ */
+const deviceAttlogStamps = new Map<string, string>();
+
+const DEVICE_TIMESTAMP_RE =
+    /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/;
+
+/** PostgREST / Supabase default page size. */
+const SUPABASE_PAGE_SIZE = 1000;
+
 // ---------------------------------------------------------
 // Supabase helpers
 // ---------------------------------------------------------
@@ -489,13 +501,19 @@ app.all("/iclock/cdata", async (req: Request, res: Response) => {
          * The K40 Pro expects an integer minute offset here — fractional
          * hour forms like 5.5 are truncated to 5 and leave the RTC
          * 30 minutes early.
+         *
+         * ATTLOGSTAMP must be the last Stamp we acknowledged for this
+         * device. Hardcoding 9999 (or 0 on every reconnect) makes the
+         * device dump historical ATTLOG again.
          */
+        const attlogStamp = await getAttlogStamp(sn);
+
         res.type("text/plain");
 
         res.send(
 `GET OPTION FROM: ${sn}
-STAMP=9999
-ATTLOGSTAMP=9999
+STAMP=${attlogStamp}
+ATTLOGSTAMP=${attlogStamp}
 OPERLOGStamp=9999
 ATTPHOTOStamp=9999
 ErrorDelay=30
@@ -510,7 +528,7 @@ Encrypt=None
 0`
         );
 
-        console.log("Handshake response sent.");
+        console.log("Handshake response sent. ATTLOGSTAMP=", attlogStamp);
 
         return;
     }
@@ -559,6 +577,7 @@ async function handleAttendance(
     deviceSN: string
 ) {
     const body = String(req.body || "");
+    const uploadStamp = String(req.query.Stamp || req.query.stamp || "").trim();
 
     console.log("\n----------------------------------------");
     console.log("ATTENDANCE EVENT");
@@ -566,6 +585,9 @@ async function handleAttendance(
 
     console.log("Raw data:");
     console.log(body);
+    if (uploadStamp) {
+        console.log("Stamp  :", uploadStamp);
+    }
 
     const lines = body
         .split(/\r?\n/)
@@ -600,10 +622,12 @@ async function handleAttendance(
         }
 
         const pin = fields[0].trim();
-        const timestamp = fields[1]?.trim() || "";
+        const deviceTimestamp = fields[1]?.trim() || "";
         const status = fields[2]?.trim() || "";
         const verifyMode = fields[3]?.trim() || "";
         const workCode = fields[4]?.trim() || "";
+        const { timestamp, date: datePart, time: timePart } =
+            resolveAttendanceTimestamp(deviceTimestamp);
 
         const event: AttendanceEvent = {
             PIN: pin,
@@ -623,6 +647,9 @@ async function handleAttendance(
         console.log("Device SN :", deviceSN);
         console.log("User PIN  :", pin);
         console.log("Timestamp :", timestamp);
+        if (deviceTimestamp && deviceTimestamp !== timestamp) {
+            console.log("Device TS :", deviceTimestamp, "(unparsed; used server time)");
+        }
         console.log("Status    :", status);
         console.log("Verify    :", getVerificationMethod(verifyMode));
         console.log("Work Code :", workCode || "(none)");
@@ -644,25 +671,40 @@ async function handleAttendance(
                 .single();
             name = prefectRow?.name || null;
         }
-        const sriLankanTime = getSriLankanTimeString();
-        const datePart = sriLankanTime.split(" ")[0] || "";
-        const timePart = sriLankanTime.split(" ")[1] || "";
 
-        const { error: insertError } = await supabase
+        const { data: existing } = await supabase
             .from("attendance_records")
-            .insert({
-                pin,
-                name,
-                timestamp: sriLankanTime,
-                date: datePart,
-                time: timePart,
-                status,
-                verify_mode: verifyMode,
-                device_sn: deviceSN
-            });
+            .select("id")
+            .eq("pin", pin)
+            .eq("timestamp", timestamp)
+            .eq("device_sn", deviceSN)
+            .maybeSingle();
 
-        if (insertError) {
-            console.error("Failed to insert attendance record:", insertError.message);
+        if (existing) {
+            console.log("Duplicate punch ignored:", pin, timestamp);
+        } else {
+            const { error: insertError } = await supabase
+                .from("attendance_records")
+                .insert({
+                    pin,
+                    name,
+                    timestamp,
+                    date: datePart,
+                    time: timePart,
+                    status,
+                    verify_mode: verifyMode,
+                    device_sn: deviceSN
+                });
+
+            if (insertError) {
+                // Unique (pin, timestamp, device_sn) — race with another insert.
+                const code = (insertError as { code?: string }).code;
+                if (code === "23505" || /duplicate|unique/i.test(insertError.message)) {
+                    console.log("Duplicate punch ignored:", pin, timestamp);
+                } else {
+                    console.error("Failed to insert attendance record:", insertError.message);
+                }
+            }
         }
 
         // -------------------------------------------------
@@ -693,6 +735,12 @@ async function handleAttendance(
         }
 
         console.log("\n========================================\n");
+    }
+
+    // Advance the per-device watermark so the next handshake does not
+    // trigger a full historical ATTLOG dump.
+    if (uploadStamp) {
+        await setAttlogStamp(deviceSN, uploadStamp);
     }
 
     res.type("text/plain");
@@ -1229,28 +1277,32 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
         )
     );
 
-    let query = supabase
-        .from("attendance_records")
-        .select("*")
-        .order("timestamp", { ascending: false });
+    let records: any[];
+    try {
+        records = await fetchAllRows((from, to) => {
+            let query = supabase
+                .from("attendance_records")
+                .select("*")
+                .order("timestamp", { ascending: false })
+                .range(from, to);
 
-    if (dateFilter) {
-        query = query.eq("date", dateFilter);
-    }
+            if (dateFilter) {
+                query = query.eq("date", dateFilter);
+            }
 
-    if (pinFilter) {
-        query = query.eq("pin", pinFilter);
-    }
+            if (pinFilter) {
+                query = query.eq("pin", pinFilter);
+            }
 
-    const { data: records, error } = await query;
-
-    if (error) {
-        res.status(500).json({ error: error.message });
+            return query;
+        });
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
         return;
     }
 
     // Filter to house prefects only
-    const prefectRecords = (records || []).filter((row: any) =>
+    const prefectRecords = records.filter((row: any) =>
         prefectByPin.has(row.pin)
     );
 
@@ -1303,19 +1355,24 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
     const pinSet = new Set((prefectRows || []).map((r) => r.pin));
     const idToPin = new Map((prefectRows || []).map((r: any) => [r.id, r.pin]));
 
-    // Fetch all distinct dates with attendance records
-    const { data: allRecords, error: recErr } = await supabase
-        .from("attendance_records")
-        .select("date, pin");
-
-    if (recErr) {
-        res.status(500).json({ error: recErr.message });
+    // Fetch all distinct dates with attendance records (paged — table can
+    // exceed Supabase's default 1000-row response cap).
+    let allRecords: { date: string; pin: string }[];
+    try {
+        allRecords = await fetchAllRows((from, to) =>
+            supabase
+                .from("attendance_records")
+                .select("date, pin")
+                .range(from, to)
+        );
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
         return;
     }
 
     // Group raw scans by date (prefects only)
     const dateMap = new Map<string, { pins: Set<string>; raw: number }>();
-    for (const row of allRecords || []) {
+    for (const row of allRecords) {
         if (!pinSet.has(row.pin)) continue;
         let bucket = dateMap.get(row.date);
         if (!bucket) {
@@ -1432,15 +1489,21 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         }
     }
 
-    // Fetch all records for this date (ascending so the earliest scan wins per slot)
-    const { data: rows, error: recErr } = await supabase
-        .from("attendance_records")
-        .select("*")
-        .eq("date", date)
-        .order("time", { ascending: true });
-
-    if (recErr) {
-        res.status(500).json({ error: recErr.message });
+    // Fetch all records for this date (ascending so the earliest scan wins
+    // per slot). Must page — a flooded day can exceed the 1000-row cap and
+    // otherwise drop later 11:15 / 1:30 punches.
+    let rows: any[];
+    try {
+        rows = await fetchAllRows((from, to) =>
+            supabase
+                .from("attendance_records")
+                .select("*")
+                .eq("date", date)
+                .order("time", { ascending: true })
+                .range(from, to)
+        );
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
         return;
     }
 
@@ -1451,7 +1514,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         third: new Set(),
     };
 
-    for (const row of rows || []) {
+    for (const row of rows) {
         const prefect: any = prefectByPin.get(row.pin);
         if (!prefect) continue; // only house prefects
 
@@ -2502,6 +2565,104 @@ function getSriLankanTimeString(): string {
 }
 
 /**
+ * Prefer the device's ATTLOG punch time. Fall back to server "now" only when
+ * the device sent a missing/malformed timestamp — overwriting real scan times
+ * with receive time mis-buckets slots and piles historical dumps onto "today".
+ */
+function resolveAttendanceTimestamp(deviceTimestamp: string): {
+    timestamp: string;
+    date: string;
+    time: string;
+} {
+    const raw = String(deviceTimestamp || "").trim();
+    const match = raw.match(DEVICE_TIMESTAMP_RE);
+    if (match) {
+        return {
+            timestamp: `${match[1]} ${match[2]}`,
+            date: match[1],
+            time: match[2],
+        };
+    }
+
+    const fallback = getSriLankanTimeString();
+    return {
+        timestamp: fallback,
+        date: fallback.split(" ")[0] || "",
+        time: fallback.split(" ")[1] || "",
+    };
+}
+
+function attlogStampSettingsKey(sn: string): string {
+    return `adms_attlog_stamp:${sn}`;
+}
+
+async function getAttlogStamp(sn: string): Promise<string> {
+    if (!sn) return "0";
+    const cached = deviceAttlogStamps.get(sn);
+    if (cached != null) return cached;
+
+    const { data, error } = await supabase
+        .from("settings")
+        .select("value")
+        .eq("key", attlogStampSettingsKey(sn))
+        .maybeSingle();
+
+    if (error) {
+        console.error("Failed to load ATTLOG stamp:", error.message);
+    }
+
+    const stamp = data?.value != null && String(data.value).trim() !== ""
+        ? String(data.value).trim()
+        : "0";
+    deviceAttlogStamps.set(sn, stamp);
+    return stamp;
+}
+
+async function setAttlogStamp(sn: string, stamp: string): Promise<void> {
+    const normalized = String(stamp || "").trim();
+    if (!sn || !normalized) return;
+
+    deviceAttlogStamps.set(sn, normalized);
+
+    const { error } = await supabase.from("settings").upsert({
+        key: attlogStampSettingsKey(sn),
+        value: normalized,
+        updated_at: new Date().toISOString(),
+    });
+
+    if (error) {
+        console.error("Failed to persist ATTLOG stamp:", error.message);
+    }
+}
+
+/**
+ * Fetch every matching row from Supabase, paging past the default 1000-row cap.
+ */
+async function fetchAllRows<T = any>(
+    runPage: (
+        from: number,
+        to: number
+    ) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+): Promise<T[]> {
+    const all: T[] = [];
+    let from = 0;
+
+    for (;;) {
+        const to = from + SUPABASE_PAGE_SIZE - 1;
+        const { data, error } = await runPage(from, to);
+        if (error) {
+            throw new Error(error.message);
+        }
+        const rows = data || [];
+        all.push(...rows);
+        if (rows.length < SUPABASE_PAGE_SIZE) break;
+        from += SUPABASE_PAGE_SIZE;
+    }
+
+    return all;
+}
+
+/**
  * POST /api/sms
  *
  * Send an SMS (short message / notice) to the ZKTeco device screen.
@@ -2622,6 +2783,54 @@ app.get("/api/devices", (_req: Request, res: Response) => {
             lastSeen: d.lastSeen.toISOString(),
             ip: d.ip || null
         }))
+    });
+});
+
+/**
+ * POST /api/devices/clear-command-queue
+ *
+ * Drop every pending ADMS command that has not yet been delivered on the
+ * next /iclock/getrequest poll (enroll, user update, SMS, deletes already
+ * sitting in memory, etc.). Optional body: { deviceSN?: string } to clear
+ * only one device; omit to clear all queues.
+ *
+ * Note: persisted pending fingerprint deletes (settings.pending_device_deletes)
+ * are not cleared — those are re-queued on the next poll so offline deletes
+ * are not lost.
+ */
+app.post("/api/devices/clear-command-queue", (req: Request, res: Response) => {
+    const sn = req.body?.deviceSN ? String(req.body.deviceSN).trim() : "";
+
+    let cleared = 0;
+    const devicesCleared: string[] = [];
+
+    if (sn) {
+        const queue = commandQueues.get(sn);
+        cleared = queue?.length ?? 0;
+        commandQueues.delete(sn);
+        devicesCleared.push(sn);
+    } else {
+        for (const [deviceSN, queue] of commandQueues.entries()) {
+            cleared += queue.length;
+            devicesCleared.push(deviceSN);
+        }
+        commandQueues.clear();
+    }
+
+    console.log("\n----------------------------------------");
+    console.log("CLEAR COMMAND QUEUE");
+    console.log("----------------------------------------");
+    console.log("Devices:", devicesCleared.length ? devicesCleared.join(", ") : "(none)");
+    console.log("Commands removed:", cleared);
+
+    res.json({
+        success: true,
+        cleared,
+        devices: devicesCleared,
+        message:
+            cleared === 0
+                ? "Command queue was already empty."
+                : `Cleared ${cleared} queued command(s) for ${devicesCleared.length} device(s).`,
     });
 });
 
