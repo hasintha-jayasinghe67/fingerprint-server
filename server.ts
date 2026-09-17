@@ -253,6 +253,16 @@ const NON_GATE_MORNING_THRESHOLD = "07:00:00";
 
 const TIME_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
+const GATE_STATUS_SET = new Set([
+    "Present",
+    "Absent",
+    "Late",
+    "EG",
+    "ES",
+    "Traitor",
+    "To be marked",
+]);
+
 type SignInSlot = "morning" | "second" | "third";
 
 type BatchLateInfo = {
@@ -1719,20 +1729,10 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
         return;
     }
 
-    const GATE_STATUSES = new Set([
-        "Present",
-        "Absent",
-        "Late",
-        "EG",
-        "ES",
-        "Traitor",
-        "To be marked",
-    ]);
-
     for (const entry of entries) {
         const prefectId = Number(entry?.prefectId);
         const status = String(entry?.status || "");
-        if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUSES.has(status)) {
+        if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUS_SET.has(status)) {
             res.status(400).json({ error: `Invalid entry: prefectId must be a positive integer and status one of Present, Absent, Late, EG, ES, Traitor, To be marked` });
             return;
         }
@@ -1794,6 +1794,315 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
     console.log(`Gate attendance saved for ${date} (${upsertRows.length} prefects)`);
 
     res.json({ success: true, saved: true, count: upsertRows.length });
+});
+
+function parseGeneralAttendanceBody(body: any): {
+    ok: true;
+    name: string;
+    date: string;
+    entries: { prefectId: number; status: string }[];
+} | { ok: false; error: string } {
+    const name = String(body?.name || "").trim();
+    const date = String(body?.date || "").trim();
+
+    if (!name) {
+        return { ok: false, error: "name is required" };
+    }
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return { ok: false, error: "Invalid date format. Use YYYY-MM-DD." };
+    }
+    if (body?.entries !== undefined && !Array.isArray(body.entries)) {
+        return { ok: false, error: "entries must be an array" };
+    }
+
+    const raw: any[] = Array.isArray(body?.entries) ? body.entries : [];
+    const parsed: { prefectId: number; status: string }[] = [];
+    const seen = new Set<number>();
+
+    for (const entry of raw) {
+        const prefectId = Number(entry?.prefectId);
+        const status = String(entry?.status || "");
+        if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUS_SET.has(status)) {
+            return {
+                ok: false,
+                error: "Invalid entry: prefectId must be a positive integer and status one of Present, Absent, Late, EG, ES, Traitor, To be marked",
+            };
+        }
+        if (seen.has(prefectId)) {
+            return { ok: false, error: `Duplicate prefectId ${prefectId}` };
+        }
+        seen.add(prefectId);
+        parsed.push({ prefectId, status });
+    }
+
+    return { ok: true, name, date, entries: parsed };
+}
+
+async function assertPrefectIdsExist(ids: number[]): Promise<string | null> {
+    if (ids.length === 0) return null;
+    const unique = [...new Set(ids)];
+    const { data, error } = await supabase
+        .from("prefects")
+        .select("id")
+        .in("id", unique);
+
+    if (error) return error.message;
+    if (!data || data.length !== unique.length) {
+        return "One or more prefect ids do not exist";
+    }
+    return null;
+}
+
+async function upsertGeneralAttendanceEntries(
+    recordId: number,
+    entries: { prefectId: number; status: string }[]
+): Promise<string | null> {
+    if (entries.length === 0) return null;
+
+    const now = new Date().toISOString();
+    const rows = entries.map((e) => ({
+        record_id: recordId,
+        prefect_id: e.prefectId,
+        status: e.status,
+        updated_at: now,
+    }));
+
+    const { error } = await supabase
+        .from("general_attendance_entries")
+        .upsert(rows, { onConflict: "record_id,prefect_id" });
+
+    return error ? error.message : null;
+}
+
+/**
+ * GET /api/general-attendance
+ *
+ * List named off-site / special-duty attendance records, newest first.
+ */
+app.get("/api/general-attendance", async (_req: Request, res: Response) => {
+    const { data: records, error: recordsErr } = await supabase
+        .from("general_attendance")
+        .select("id, name, date, created_at")
+        .order("date", { ascending: false })
+        .order("id", { ascending: false });
+
+    if (recordsErr) {
+        res.status(500).json({ error: recordsErr.message });
+        return;
+    }
+
+    const { data: entryRows, error: entriesErr } = await supabase
+        .from("general_attendance_entries")
+        .select("record_id");
+
+    if (entriesErr) {
+        res.status(500).json({ error: entriesErr.message });
+        return;
+    }
+
+    const counts = new Map<number, number>();
+    for (const row of entryRows || []) {
+        const id = Number(row.record_id);
+        counts.set(id, (counts.get(id) || 0) + 1);
+    }
+
+    res.json({
+        records: (records || []).map((r: any) => ({
+            id: r.id,
+            name: r.name,
+            date: r.date,
+            prefectCount: counts.get(r.id) || 0,
+            createdAt: r.created_at,
+        })),
+    });
+});
+
+/**
+ * GET /api/general-attendance/:id
+ *
+ * One record plus a row for every current house prefect. Prefects
+ * added after the record was saved appear as "To be marked".
+ */
+app.get("/api/general-attendance/:id", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid ID" });
+        return;
+    }
+
+    const { data: record, error: recordErr } = await supabase
+        .from("general_attendance")
+        .select("*")
+        .eq("id", id)
+        .maybeSingle();
+
+    if (recordErr) {
+        res.status(500).json({ error: recordErr.message });
+        return;
+    }
+    if (!record) {
+        res.status(404).json({ error: "General attendance record not found" });
+        return;
+    }
+
+    const { data: prefects, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id, pin, name, class, code")
+        .order("name", { ascending: true });
+
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+
+    const { data: entryRows, error: entriesErr } = await supabase
+        .from("general_attendance_entries")
+        .select("prefect_id, status")
+        .eq("record_id", id);
+
+    if (entriesErr) {
+        res.status(500).json({ error: entriesErr.message });
+        return;
+    }
+
+    const statusByPrefect = new Map<number, string>();
+    for (const row of entryRows || []) {
+        statusByPrefect.set(row.prefect_id, row.status);
+    }
+
+    res.json({
+        id: record.id,
+        name: record.name,
+        date: record.date,
+        createdAt: record.created_at,
+        updatedAt: record.updated_at,
+        entries: (prefects || []).map((p: any) => ({
+            prefectId: p.id,
+            pin: p.pin,
+            name: p.name,
+            class: p.class || null,
+            code: p.code || null,
+            status: statusByPrefect.get(p.id) || "To be marked",
+        })),
+    });
+});
+
+/**
+ * POST /api/general-attendance
+ *
+ * Create a named off-site attendance record.
+ * Body: { name, date, entries?: [{ prefectId, status }] }
+ */
+app.post("/api/general-attendance", async (req: Request, res: Response) => {
+    const parsed = parseGeneralAttendanceBody(req.body);
+    if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+    }
+
+    const prefectErr = await assertPrefectIdsExist(parsed.entries.map((e) => e.prefectId));
+    if (prefectErr) {
+        const status = prefectErr.startsWith("One or more") ? 400 : 500;
+        res.status(status).json({ error: prefectErr });
+        return;
+    }
+
+    const now = new Date().toISOString();
+    const { data: record, error: insertErr } = await supabase
+        .from("general_attendance")
+        .insert({ name: parsed.name, date: parsed.date, updated_at: now })
+        .select()
+        .single();
+
+    if (insertErr || !record) {
+        res.status(500).json({ error: insertErr?.message || "Failed to create record" });
+        return;
+    }
+
+    const upsertErr = await upsertGeneralAttendanceEntries(record.id, parsed.entries);
+    if (upsertErr) {
+        res.status(500).json({ error: upsertErr });
+        return;
+    }
+
+    console.log(`General attendance created: ${record.id} (${parsed.entries.length} prefects)`);
+
+    res.status(201).json({
+        success: true,
+        id: record.id,
+        name: record.name,
+        date: record.date,
+        count: parsed.entries.length,
+    });
+});
+
+/**
+ * PUT /api/general-attendance/:id
+ *
+ * Update name, date, and prefect statuses.
+ * Body: { name, date, entries?: [{ prefectId, status }] }
+ */
+app.put("/api/general-attendance/:id", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid ID" });
+        return;
+    }
+
+    const parsed = parseGeneralAttendanceBody(req.body);
+    if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+    }
+
+    const { data: existing, error: fetchErr } = await supabase
+        .from("general_attendance")
+        .select("id")
+        .eq("id", id)
+        .maybeSingle();
+
+    if (fetchErr) {
+        res.status(500).json({ error: fetchErr.message });
+        return;
+    }
+    if (!existing) {
+        res.status(404).json({ error: "General attendance record not found" });
+        return;
+    }
+
+    const prefectErr = await assertPrefectIdsExist(parsed.entries.map((e) => e.prefectId));
+    if (prefectErr) {
+        const status = prefectErr.startsWith("One or more") ? 400 : 500;
+        res.status(status).json({ error: prefectErr });
+        return;
+    }
+
+    const now = new Date().toISOString();
+    const { error: updateErr } = await supabase
+        .from("general_attendance")
+        .update({ name: parsed.name, date: parsed.date, updated_at: now })
+        .eq("id", id);
+
+    if (updateErr) {
+        res.status(500).json({ error: updateErr.message });
+        return;
+    }
+
+    const upsertErr = await upsertGeneralAttendanceEntries(id, parsed.entries);
+    if (upsertErr) {
+        res.status(500).json({ error: upsertErr });
+        return;
+    }
+
+    console.log(`General attendance updated: ${id} (${parsed.entries.length} prefects)`);
+
+    res.json({
+        success: true,
+        id,
+        name: parsed.name,
+        date: parsed.date,
+        count: parsed.entries.length,
+    });
 });
 
 /**

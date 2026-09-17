@@ -18,6 +18,11 @@
 --   gate_sheet          Weekly gate-duty roster: which day (Mon-Fri)
 --                       each prefect is assigned to the gate
 --                       (MG = Morning Gate, PG = Post Gate, PBG = ?)
+--   general_attendance  Named off-site / special-duty attendance
+--                       records (name + date), independent of the
+--                       fingerprint device
+--   general_attendance_entries  Per-prefect status on a general
+--                       attendance record
 
 -- -----------------------------------------------------------
 -- prefects
@@ -160,6 +165,38 @@ CREATE TABLE IF NOT EXISTS gate_sheet (
 CREATE INDEX IF NOT EXISTS idx_gate_sheet_prefect ON gate_sheet(prefect_id);
 
 -- -----------------------------------------------------------
+-- general_attendance
+-- -----------------------------------------------------------
+-- Named attendance for special / off-site duties when the
+-- fingerprint device is not available. Identified by a name
+-- plus a date (YYYY-MM-DD); not tied to daily gate sheets.
+
+CREATE TABLE IF NOT EXISTS general_attendance (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        TEXT NOT NULL,
+    date        TEXT NOT NULL,                     -- 'YYYY-MM-DD'
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_general_attendance_date ON general_attendance(date);
+
+-- One status per prefect per general-attendance record.
+CREATE TABLE IF NOT EXISTS general_attendance_entries (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    record_id   BIGINT NOT NULL REFERENCES general_attendance(id) ON DELETE CASCADE,
+    prefect_id  BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CONSTRAINT general_attendance_entries_status_check
+                CHECK (status IN ('Present', 'Absent', 'Late', 'EG', 'ES', 'Traitor', 'To be marked')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (record_id, prefect_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_general_attendance_entries_record
+    ON general_attendance_entries(record_id);
+
+-- -----------------------------------------------------------
 -- (Optional) Row-level security policies
 -- -----------------------------------------------------------
 -- The service_role key bypasses RLS, so these are only needed
@@ -171,6 +208,8 @@ ALTER TABLE attendance_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gate_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gate_sheet ENABLE ROW LEVEL SECURITY;
+ALTER TABLE general_attendance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE general_attendance_entries ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "Allow all for service_role" ON prefects
     FOR ALL USING (auth.role() = 'service_role');
@@ -188,4 +227,10 @@ CREATE POLICY "Allow all for service_role" ON gate_attendance
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON gate_sheet
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON general_attendance
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON general_attendance_entries
     FOR ALL USING (auth.role() = 'service_role');
