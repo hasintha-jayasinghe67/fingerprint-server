@@ -1796,6 +1796,308 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
     res.json({ success: true, saved: true, count: upsertRows.length });
 });
 
+// -----------------------------------------------------------
+// Gate attendance excuses (ES / EG lists)
+// -----------------------------------------------------------
+
+type ExcusePrefect = {
+    id: number;
+    name: string;
+    code: string | null;
+    pin: string;
+};
+
+function normalizeExcuseKey(value: string): string {
+    return String(value || "")
+        .normalize("NFKC")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "");
+}
+
+/** Split pasted ES/EG text into match tokens (newlines, commas, code runs). */
+function parseExcuseTokens(text: string): string[] {
+    const seen = new Set<string>();
+    const tokens: string[] = [];
+
+    const add = (raw: string) => {
+        const trimmed = raw.trim();
+        if (!trimmed) return;
+        const key = normalizeExcuseKey(trimmed);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        tokens.push(trimmed);
+    };
+
+    for (const rawLine of String(text || "").split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+
+        // Lines that are mostly house-codes like "AMR 137 LEN 146" or
+        // "AMR137, LEN146" → extract each code token.
+        const codeRuns = line.match(/[A-Za-z]{2,}\s*\d+/g);
+        if (codeRuns && codeRuns.length >= 2) {
+            for (const run of codeRuns) add(run);
+            continue;
+        }
+
+        for (const part of line.split(/[,;\t]+/)) {
+            add(part);
+        }
+    }
+
+    return tokens;
+}
+
+function buildExcuseIndexes(prefects: ExcusePrefect[]) {
+    const byExact = new Map<string, number[]>();
+    const bySurname = new Map<string, number[]>();
+    const byCodeDigits = new Map<string, number[]>();
+
+    const push = (map: Map<string, number[]>, key: string, id: number) => {
+        if (!key) return;
+        const list = map.get(key);
+        if (list) list.push(id);
+        else map.set(key, [id]);
+    };
+
+    for (const p of prefects) {
+        push(byExact, normalizeExcuseKey(p.name), p.id);
+        push(byExact, normalizeExcuseKey(p.pin), p.id);
+        if (p.code) {
+            const codeKey = normalizeExcuseKey(p.code);
+            push(byExact, codeKey, p.id);
+            const digits = codeKey.replace(/^[a-z]+/, "");
+            if (digits) push(byCodeDigits, digits, p.id);
+        }
+
+        const parts = String(p.name || "").trim().split(/\s+/);
+        const surname = parts.length ? parts[parts.length - 1] : "";
+        push(bySurname, normalizeExcuseKey(surname), p.id);
+    }
+
+    return { byExact, bySurname, byCodeDigits };
+}
+
+function resolveExcuseToken(
+    token: string,
+    indexes: ReturnType<typeof buildExcuseIndexes>
+): number | null {
+    const key = normalizeExcuseKey(token);
+    if (!key) return null;
+
+    const unique = (ids: number[] | undefined): number | null =>
+        ids && ids.length === 1 ? ids[0] : null;
+
+    const exact = unique(indexes.byExact.get(key));
+    if (exact != null) return exact;
+
+    // "137" → unique code ending in 137 (e.g. AMR 137)
+    if (/^\d+$/.test(key)) {
+        const byDigits = unique(indexes.byCodeDigits.get(key));
+        if (byDigits != null) return byDigits;
+    }
+
+    // Surname-only when it uniquely identifies one prefect
+    const bySurname = unique(indexes.bySurname.get(key));
+    if (bySurname != null) return bySurname;
+
+    return null;
+}
+
+function canApplyExcuseStatus(
+    status: string,
+    kind: "ES" | "EG"
+): boolean {
+    if (status === "Late") return kind === "EG";
+    return (
+        !status ||
+        status === "To be marked" ||
+        status === "Present" ||
+        status === "Traitor" ||
+        status === "Absent" ||
+        status === "ES" ||
+        status === "EG"
+    );
+}
+
+const MARKED_GATE_STATUSES = new Set([
+    "Present",
+    "Absent",
+    "Late",
+    "EG",
+    "ES",
+]);
+
+/**
+ * POST /api/gate-attendance/:date/excuses
+ *
+ * Body: { es?: string, eg?: string }
+ * Matches pasted codes/names/PINs server-side and upserts gate statuses.
+ * Requires the date to already be saved.
+ */
+app.post("/api/gate-attendance/:date/excuses", async (req: Request, res: Response) => {
+    const date = String(req.params.date || "");
+
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
+        return;
+    }
+
+    const esText = String(req.body?.es ?? "");
+    const egText = String(req.body?.eg ?? "");
+    const esTokens = parseExcuseTokens(esText);
+    const egTokens = parseExcuseTokens(egText);
+
+    if (esTokens.length === 0 && egTokens.length === 0) {
+        res.status(400).json({
+            error: "Enter at least one code, name, or PIN in ES or EG.",
+        });
+        return;
+    }
+
+    const { data: savedRows, error: savedErr } = await supabase
+        .from("gate_attendance")
+        .select("id")
+        .eq("date", date)
+        .eq("saved", true)
+        .limit(1);
+
+    if (savedErr) {
+        res.status(500).json({ error: savedErr.message });
+        return;
+    }
+    if (!savedRows || savedRows.length === 0) {
+        res.status(400).json({
+            error: "Save gate attendance before applying excuses.",
+        });
+        return;
+    }
+
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id, name, code, pin");
+
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+
+    const prefects: ExcusePrefect[] = (prefectRows || []).map((p: any) => ({
+        id: Number(p.id),
+        name: String(p.name || ""),
+        code: p.code == null ? null : String(p.code),
+        pin: String(p.pin || ""),
+    }));
+
+    const { data: gateRows, error: gateErr } = await supabase
+        .from("gate_attendance")
+        .select("prefect_id, status")
+        .eq("date", date);
+
+    if (gateErr) {
+        res.status(500).json({ error: gateErr.message });
+        return;
+    }
+
+    const statusByPrefect = new Map<number, string>();
+    for (const row of gateRows || []) {
+        statusByPrefect.set(Number((row as any).prefect_id), String((row as any).status));
+    }
+
+    const indexes = buildExcuseIndexes(prefects);
+    const next = new Map<number, string>();
+    for (const p of prefects) {
+        next.set(p.id, statusByPrefect.get(p.id) || "To be marked");
+    }
+
+    const matchedKeys = new Set<string>();
+    const appliedEsIds = new Set<number>();
+    const appliedEgIds = new Set<number>();
+
+    for (const token of esTokens) {
+        const id = resolveExcuseToken(token, indexes);
+        if (id == null) continue;
+        matchedKeys.add(normalizeExcuseKey(token));
+        const current = next.get(id) || "";
+        if (canApplyExcuseStatus(current, "ES")) {
+            next.set(id, "ES");
+            appliedEsIds.add(id);
+        }
+    }
+
+    for (const token of egTokens) {
+        const id = resolveExcuseToken(token, indexes);
+        if (id == null) continue;
+        matchedKeys.add(normalizeExcuseKey(token));
+        const current = next.get(id) || "";
+        if (canApplyExcuseStatus(current, "EG")) {
+            next.set(id, "EG");
+            appliedEgIds.add(id);
+            appliedEsIds.delete(id);
+        }
+    }
+
+    const unmatched = [...esTokens, ...egTokens].filter(
+        (token) => !matchedKeys.has(normalizeExcuseKey(token))
+    );
+
+    const appliedEs = appliedEsIds.size;
+    const appliedEg = appliedEgIds.size;
+
+    if (appliedEs === 0 && appliedEg === 0) {
+        res.status(400).json({
+            error:
+                unmatched.length > 0
+                    ? `No prefect matched: ${unmatched.slice(0, 8).join(", ")}${unmatched.length > 8 ? "…" : ""}. Use code, full name, surname, or PIN.`
+                    : "No statuses were updated. Late can only be overwritten by EG.",
+            unmatched,
+            appliedEs,
+            appliedEg,
+        });
+        return;
+    }
+
+    // Traitor-fill only when every pasted token matched.
+    if (unmatched.length === 0) {
+        for (const [id, status] of next) {
+            if (!MARKED_GATE_STATUSES.has(status)) {
+                next.set(id, "Traitor");
+            }
+        }
+    }
+
+    const now = new Date().toISOString();
+    const upsertRows = [...next.entries()].map(([prefectId, status]) => ({
+        date,
+        prefect_id: prefectId,
+        status,
+        saved: true,
+        updated_at: now,
+    }));
+
+    const { error: upsertErr } = await supabase
+        .from("gate_attendance")
+        .upsert(upsertRows, { onConflict: "date,prefect_id" });
+
+    if (upsertErr) {
+        res.status(500).json({ error: upsertErr.message });
+        return;
+    }
+
+    console.log(
+        `Excuses applied for ${date}: ES=${appliedEs} EG=${appliedEg} unmatched=${unmatched.length}`
+    );
+
+    res.json({
+        success: true,
+        appliedEs,
+        appliedEg,
+        unmatched,
+        traitorFill: unmatched.length === 0,
+        count: upsertRows.length,
+    });
+});
+
 function parseGeneralAttendanceBody(body: any): {
     ok: true;
     name: string;
