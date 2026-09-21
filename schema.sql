@@ -23,6 +23,8 @@
 --                       fingerprint device
 --   general_attendance_entries  Per-prefect status on a general
 --                       attendance record
+--   slot_attendance     Saved Present/Absent for 11:15 (second) and
+--                       1:30 (third) sign-in sessions per prefect/date
 
 -- -----------------------------------------------------------
 -- prefects
@@ -197,6 +199,33 @@ CREATE INDEX IF NOT EXISTS idx_general_attendance_entries_record
     ON general_attendance_entries(record_id);
 
 -- -----------------------------------------------------------
+-- slot_attendance
+-- -----------------------------------------------------------
+-- Present / Absent for the 11:15 (second) and 1:30 (third) daily
+-- sessions. One row per prefect per date per slot; rows exist only
+-- after a save from the web app.
+
+CREATE TABLE IF NOT EXISTS slot_attendance (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    date        TEXT NOT NULL,                     -- 'YYYY-MM-DD'
+    slot        TEXT NOT NULL CONSTRAINT slot_attendance_slot_check
+                CHECK (slot IN ('second', 'third')),
+    prefect_id  BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CONSTRAINT slot_attendance_status_check
+                CHECK (status IN ('Present', 'Absent')),
+    saved       BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (date, slot, prefect_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_slot_attendance_date
+    ON slot_attendance(date);
+
+CREATE INDEX IF NOT EXISTS idx_slot_attendance_date_slot
+    ON slot_attendance(date, slot);
+
+-- -----------------------------------------------------------
 -- (Optional) Row-level security policies
 -- -----------------------------------------------------------
 -- The service_role key bypasses RLS, so these are only needed
@@ -210,6 +239,7 @@ ALTER TABLE gate_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gate_sheet ENABLE ROW LEVEL SECURITY;
 ALTER TABLE general_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE general_attendance_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE slot_attendance ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "Allow all for service_role" ON prefects
     FOR ALL USING (auth.role() = 'service_role');
@@ -233,4 +263,7 @@ CREATE POLICY "Allow all for service_role" ON general_attendance
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON general_attendance_entries
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON slot_attendance
     FOR ALL USING (auth.role() = 'service_role');

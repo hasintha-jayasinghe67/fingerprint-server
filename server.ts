@@ -233,9 +233,9 @@ function parseKeyValueFields(line: string): Record<string, string> {
 
 /**
  * The three daily sign-in slots:
- *   morning – any scan before 11:00 (target time depends on gate duty)
- *   11:15   – anyone who scans at/past 11:00 falls under the 11:15 sign-in
- *   1:30    – anyone who scans at/past 1:20pm (13:20) falls under the 1:30 sign-in
+ *   morning – any scan before 10:50 (target time depends on gate duty)
+ *   11:15   – anyone who scans after 10:50 falls under the 11:15 sign-in
+ *   1:30    – anyone who scans after 1:15pm (13:15) falls under the 1:30 sign-in
  *
  * Morning late rules:
  *   - In a batch + extended → late after that batch's morning_signin_time
@@ -246,8 +246,8 @@ function parseKeyValueFields(line: string): Record<string, string> {
  * so plain lexicographic comparison is correct.
  */
 
-const SECOND_SLOT_AT = "11:00:00";
-const THIRD_SLOT_AT = "13:20:00";
+const SECOND_SLOT_AT = "10:50:00";
+const THIRD_SLOT_AT = "13:15:00";
 /** Morning late cutoff when batch time does not apply. */
 const NON_GATE_MORNING_THRESHOLD = "07:00:00";
 
@@ -263,7 +263,11 @@ const GATE_STATUS_SET = new Set([
     "To be marked",
 ]);
 
+const SLOT_ATTENDANCE_STATUS_SET = new Set(["Present", "Absent"]);
+const SLOT_ATTENDANCE_SLOTS = new Set(["second", "third"]);
+
 type SignInSlot = "morning" | "second" | "third";
+type AttendanceSlot = "second" | "third";
 
 type BatchLateInfo = {
     morningSigninTime: string;
@@ -1417,6 +1421,26 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
         bucket.pins.add(String(idToPin.get(row.prefect_id) ?? row.prefect_id));
     }
 
+    // Same for saved 11:15 / 1:30 slot attendance.
+    const { data: slotAttRows, error: slotAttListErr } = await supabase
+        .from("slot_attendance")
+        .select("date, prefect_id")
+        .eq("saved", true);
+
+    if (slotAttListErr) {
+        res.status(500).json({ error: slotAttListErr.message });
+        return;
+    }
+
+    for (const row of slotAttRows || []) {
+        let bucket = gateMap.get(row.date);
+        if (!bucket) {
+            bucket = { pins: new Set(), hasGate: true };
+            gateMap.set(row.date, bucket);
+        }
+        bucket.pins.add(String(idToPin.get(row.prefect_id) ?? row.prefect_id));
+    }
+
     const allDates = new Set([...dateMap.keys(), ...gateMap.keys()]);
 
     const result = Array.from(allDates)
@@ -1445,6 +1469,7 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
  *            with 'late' already computed for the morning slot
  *   - gate:  all prefects with saved status (or null), gateAssignment
  *            (MG/PG/PBG for this weekday), signedIn, and gateSaved
+ *   - slotAttendance: Present/Absent for second (11:15) and third (1:30)
  *   - dayOfWeek: 1=Mon ... 7=Sun for this date
  *   - batches: id/name/morningSigninTime/extended for UI copy
  */
@@ -1535,6 +1560,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         const hasGateAssignment = gateAssignmentByPrefect.has(prefect.id);
         const batch = batchForPrefect(prefect, batchMap);
         slots[slot].push({
+            prefectId: prefect.id,
             pin: row.pin,
             name: row.name || prefect.name || `User ${row.pin}`,
             class: prefect.class || null,
@@ -1597,6 +1623,44 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         signedIn: signedInPins.has(p.pin),
     }));
 
+    // Present/Absent for 11:15 (second) and 1:30 (third) sessions.
+    const { data: slotRows, error: slotAttErr } = await supabase
+        .from("slot_attendance")
+        .select("*")
+        .eq("date", date);
+
+    if (slotAttErr) {
+        res.status(500).json({ error: slotAttErr.message });
+        return;
+    }
+
+    const slotList = slotRows || [];
+    const buildSlotAttendance = (slot: AttendanceSlot) => {
+        const rowsForSlot = slotList.filter((r: any) => r.slot === slot);
+        const byPrefect = new Map(rowsForSlot.map((r: any) => [r.prefect_id, r]));
+        const saved =
+            rowsForSlot.length > 0 && rowsForSlot.every((r: any) => r.saved);
+        const timeByPin = new Map(
+            (slots[slot] || []).map((e: any) => [e.pin, e.time as string])
+        );
+        const entries = prefects.map((p: any) => {
+            const time = timeByPin.get(p.pin) || null;
+            return {
+                prefectId: p.id,
+                pin: p.pin,
+                name: p.name,
+                class: p.class || null,
+                code: p.code || null,
+                registered: !!p.registered,
+                time,
+                status: byPrefect.get(p.id)?.status || null,
+                // Signed-in prefects default to Present; others Absent.
+                defaultStatus: time ? "Present" : "Absent",
+            };
+        });
+        return { saved, entries };
+    };
+
     res.json({
         date,
         batches: (batchRows || []).map((b: any) => ({
@@ -1609,6 +1673,10 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         dayOfWeek,
         gateEntries,
         slots,
+        slotAttendance: {
+            second: buildSlotAttendance("second"),
+            third: buildSlotAttendance("third"),
+        },
     });
 });
 
@@ -1794,6 +1862,114 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
     console.log(`Gate attendance saved for ${date} (${upsertRows.length} prefects)`);
 
     res.json({ success: true, saved: true, count: upsertRows.length });
+});
+
+/**
+ * POST /api/slot-attendance/:date/:slot
+ *
+ * Save Present/Absent for the 11:15 (second) or 1:30 (third) session.
+ * Body: { entries: [{ prefectId, status }], force?: boolean }
+ *
+ * Once saved, further saves are rejected with 409 unless force=true
+ * (superuser edits).
+ */
+app.post("/api/slot-attendance/:date/:slot", async (req: Request, res: Response) => {
+    const date = String(req.params.date || "");
+    const slot = String(req.params.slot || "");
+
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
+        return;
+    }
+
+    if (!SLOT_ATTENDANCE_SLOTS.has(slot)) {
+        res.status(400).json({ error: "slot must be 'second' or 'third'" });
+        return;
+    }
+
+    const entries: any[] = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const force = req.body?.force === true;
+
+    if (entries.length === 0) {
+        res.status(400).json({ error: "entries is required" });
+        return;
+    }
+
+    for (const entry of entries) {
+        const prefectId = Number(entry?.prefectId);
+        const status = String(entry?.status || "");
+        if (
+            !Number.isInteger(prefectId) ||
+            prefectId <= 0 ||
+            !SLOT_ATTENDANCE_STATUS_SET.has(status)
+        ) {
+            res.status(400).json({
+                error: "Invalid entry: prefectId must be a positive integer and status Present or Absent",
+            });
+            return;
+        }
+    }
+
+    const { data: savedRows, error: savedErr } = await supabase
+        .from("slot_attendance")
+        .select("id")
+        .eq("date", date)
+        .eq("slot", slot)
+        .eq("saved", true)
+        .limit(1);
+
+    if (savedErr) {
+        res.status(500).json({ error: savedErr.message });
+        return;
+    }
+
+    if (savedRows && savedRows.length > 0 && !force) {
+        res.status(409).json({
+            error: `Attendance for this ${slot === "second" ? "11:15" : "1:30"} session has already been saved and is view-only.`,
+        });
+        return;
+    }
+
+    const ids = [...new Set(entries.map((e) => Number(e.prefectId)))];
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id")
+        .in("id", ids);
+
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+
+    if (!prefectRows || prefectRows.length !== ids.length) {
+        res.status(400).json({ error: "One or more prefect ids do not exist" });
+        return;
+    }
+
+    const now = new Date().toISOString();
+    const upsertRows = entries.map((e) => ({
+        date,
+        slot,
+        prefect_id: Number(e.prefectId),
+        status: String(e.status),
+        saved: true,
+        updated_at: now,
+    }));
+
+    const { error: upsertErr } = await supabase
+        .from("slot_attendance")
+        .upsert(upsertRows, { onConflict: "date,slot,prefect_id" });
+
+    if (upsertErr) {
+        res.status(500).json({ error: upsertErr.message });
+        return;
+    }
+
+    console.log(
+        `Slot attendance saved for ${date} / ${slot} (${upsertRows.length} prefects)`
+    );
+
+    res.json({ success: true, saved: true, count: upsertRows.length, slot });
 });
 
 // -----------------------------------------------------------
@@ -2979,6 +3155,12 @@ app.delete("/api/prefects/:id", async (req: Request, res: Response) => {
     // Remove gate-attendance entries for this prefect
     await supabase
         .from("gate_attendance")
+        .delete()
+        .eq("prefect_id", id);
+
+    // Remove slot-attendance entries for this prefect
+    await supabase
+        .from("slot_attendance")
         .delete()
         .eq("prefect_id", id);
 
