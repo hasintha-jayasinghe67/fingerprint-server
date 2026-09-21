@@ -3,8 +3,8 @@
 -- ============================================================
 -- Keeps ONE punch per house prefect per sign-in slot (earliest time):
 --   morning – before 10:50
---   11:15   – 10:50 inclusive through before 13:15
---   1:30    – 13:15 onwards
+--   11:15   – 10:50 inclusive through before 13:00
+--   1:30    – 13:00 onwards
 --
 -- Deletes every other prefect punch on that date.
 -- Non-prefect rows are left untouched.
@@ -31,7 +31,7 @@ WITH classified AS (
         ar.time,
         ar.timestamp,
         CASE
-            WHEN ar.time >= '13:15:00' THEN 'third'    -- 1:30 session
+            WHEN ar.time >= '13:00:00' THEN 'third'    -- 1:30 session
             WHEN ar.time >= '10:50:00' THEN 'second'   -- 11:15 session
             ELSE 'morning'
         END AS slot
@@ -66,7 +66,7 @@ WITH classified AS (
         ar.id,
         ar.pin,
         CASE
-            WHEN ar.time >= '13:15:00' THEN 'third'
+            WHEN ar.time >= '13:00:00' THEN 'third'
             WHEN ar.time >= '10:50:00' THEN 'second'
             ELSE 'morning'
         END AS slot,

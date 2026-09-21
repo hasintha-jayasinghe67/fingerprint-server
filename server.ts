@@ -235,7 +235,7 @@ function parseKeyValueFields(line: string): Record<string, string> {
  * The three daily sign-in slots:
  *   morning – any scan before 10:50 (target time depends on gate duty)
  *   11:15   – anyone who scans after 10:50 falls under the 11:15 sign-in
- *   1:30    – anyone who scans after 1:15pm (13:15) falls under the 1:30 sign-in
+ *   1:30    – anyone who scans after 1:00pm (13:00) falls under the 1:30 sign-in
  *
  * Morning late rules:
  *   - In a batch + extended → late after that batch's morning_signin_time
@@ -247,7 +247,7 @@ function parseKeyValueFields(line: string): Record<string, string> {
  */
 
 const SECOND_SLOT_AT = "10:50:00";
-const THIRD_SLOT_AT = "13:15:00";
+const THIRD_SLOT_AT = "13:00:00";
 /** Morning late cutoff when batch time does not apply. */
 const NON_GATE_MORNING_THRESHOLD = "07:00:00";
 
@@ -1635,6 +1635,9 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     }
 
     const slotList = slotRows || [];
+    const morningPins = new Set(slots.morning.map((e: any) => e.pin as string));
+    const morningPrefects = prefects.filter((p: any) => morningPins.has(p.pin));
+
     const buildSlotAttendance = (slot: AttendanceSlot) => {
         const rowsForSlot = slotList.filter((r: any) => r.slot === slot);
         const byPrefect = new Map(rowsForSlot.map((r: any) => [r.prefect_id, r]));
@@ -1643,7 +1646,8 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         const timeByPin = new Map(
             (slots[slot] || []).map((e: any) => [e.pin, e.time as string])
         );
-        const entries = prefects.map((p: any) => {
+        // Only morning check-in prefects appear on 11:15 / 1:30 tabs.
+        const entries = morningPrefects.map((p: any) => {
             const time = timeByPin.get(p.pin) || null;
             return {
                 prefectId: p.id,
@@ -1654,7 +1658,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
                 registered: !!p.registered,
                 time,
                 status: byPrefect.get(p.id)?.status || null,
-                // Signed-in prefects default to Present; others Absent.
+                // Signed in for this slot → Present; otherwise Absent.
                 defaultStatus: time ? "Present" : "Absent",
             };
         });
