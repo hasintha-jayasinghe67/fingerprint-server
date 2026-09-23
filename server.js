@@ -90,10 +90,21 @@ function parseKeyValueFields(line) {
   }
   return result;
 }
-const SECOND_SLOT_AT = "11:00:00";
-const THIRD_SLOT_AT = "13:20:00";
+const SECOND_SLOT_AT = "10:50:00";
+const THIRD_SLOT_AT = "13:00:00";
 const NON_GATE_MORNING_THRESHOLD = "07:00:00";
 const TIME_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const GATE_STATUS_SET = /* @__PURE__ */ new Set([
+  "Present",
+  "Absent",
+  "Late",
+  "EG",
+  "ES",
+  "Traitor",
+  "To be marked"
+]);
+const SLOT_ATTENDANCE_STATUS_SET = /* @__PURE__ */ new Set(["Present", "Absent"]);
+const SLOT_ATTENDANCE_SLOTS = /* @__PURE__ */ new Set(["second", "third"]);
 function classifySignInSlot(time) {
   const t = String(time || "00:00:00");
   if (t >= THIRD_SLOT_AT) return "third";
@@ -727,6 +738,21 @@ app.get("/api/attendance/dates", async (_req, res) => {
     }
     bucket.pins.add(String(idToPin.get(row.prefect_id) ?? row.prefect_id));
   }
+  const { data: slotAttRows, error: slotAttListErr } = await supabase.from("slot_attendance").select("date, prefect_id").eq("saved", true);
+  if (slotAttListErr) {
+    console.error(
+      "slot_attendance list query failed (is the migration applied?):",
+      slotAttListErr.message
+    );
+  }
+  for (const row of slotAttListErr ? [] : slotAttRows || []) {
+    let bucket = gateMap.get(row.date);
+    if (!bucket) {
+      bucket = { pins: /* @__PURE__ */ new Set(), hasGate: true };
+      gateMap.set(row.date, bucket);
+    }
+    bucket.pins.add(String(idToPin.get(row.prefect_id) ?? row.prefect_id));
+  }
   const allDates = /* @__PURE__ */ new Set([...dateMap.keys(), ...gateMap.keys()]);
   const result = Array.from(allDates).map((date) => {
     const raw = dateMap.get(date);
@@ -792,6 +818,7 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     const hasGateAssignment = gateAssignmentByPrefect.has(prefect.id);
     const batch = batchForPrefect(prefect, batchMap);
     slots[slot].push({
+      prefectId: prefect.id,
       pin: row.pin,
       name: row.name || prefect.name || `User ${row.pin}`,
       class: prefect.class || null,
@@ -837,6 +864,44 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     // True when the prefect has at least one fingerprint scan today.
     signedIn: signedInPins.has(p.pin)
   }));
+  const { data: slotRows, error: slotAttErr } = await supabase.from("slot_attendance").select("*").eq("date", date);
+  if (slotAttErr) {
+    console.error(
+      "slot_attendance query failed (is the migration applied?):",
+      slotAttErr.message
+    );
+  }
+  const slotList = slotAttErr ? [] : slotRows || [];
+  const morningPins = new Set(
+    slots.morning.map((e) => String(e.pin))
+  );
+  const morningPrefects = prefects.filter(
+    (p) => morningPins.has(String(p.pin))
+  );
+  const buildSlotAttendance = (slot) => {
+    const rowsForSlot = slotList.filter((r) => r.slot === slot);
+    const byPrefect = new Map(rowsForSlot.map((r) => [r.prefect_id, r]));
+    const saved = rowsForSlot.length > 0 && rowsForSlot.every((r) => r.saved);
+    const timeByPin = new Map(
+      (slots[slot] || []).map((e) => [String(e.pin), e.time])
+    );
+    const entries = morningPrefects.map((p) => {
+      const time = timeByPin.get(String(p.pin)) || null;
+      return {
+        prefectId: p.id,
+        pin: p.pin,
+        name: p.name,
+        class: p.class || null,
+        code: p.code || null,
+        registered: !!p.registered,
+        time,
+        status: byPrefect.get(p.id)?.status || null,
+        // Signed in for this slot → Present; otherwise Absent.
+        defaultStatus: time ? "Present" : "Absent"
+      };
+    });
+    return { saved, entries };
+  };
   res.json({
     date,
     batches: (batchRows || []).map((b) => ({
@@ -848,7 +913,11 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     gateSaved,
     dayOfWeek,
     gateEntries,
-    slots
+    slots,
+    slotAttendance: {
+      second: buildSlotAttendance("second"),
+      third: buildSlotAttendance("third")
+    }
   });
 });
 app.get("/api/settings", async (_req, res) => {
@@ -922,19 +991,10 @@ app.post("/api/gate-attendance/:date", async (req, res) => {
     res.status(400).json({ error: "entries is required" });
     return;
   }
-  const GATE_STATUSES = /* @__PURE__ */ new Set([
-    "Present",
-    "Absent",
-    "Late",
-    "EG",
-    "ES",
-    "Traitor",
-    "To be marked"
-  ]);
   for (const entry of entries) {
     const prefectId = Number(entry?.prefectId);
     const status = String(entry?.status || "");
-    if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUSES.has(status)) {
+    if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUS_SET.has(status)) {
       res.status(400).json({ error: `Invalid entry: prefectId must be a positive integer and status one of Present, Absent, Late, EG, ES, Traitor, To be marked` });
       return;
     }
@@ -973,6 +1033,476 @@ app.post("/api/gate-attendance/:date", async (req, res) => {
   }
   console.log(`Gate attendance saved for ${date} (${upsertRows.length} prefects)`);
   res.json({ success: true, saved: true, count: upsertRows.length });
+});
+app.post("/api/slot-attendance/:date/:slot", async (req, res) => {
+  const date = String(req.params.date || "");
+  const slot = String(req.params.slot || "");
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
+    return;
+  }
+  if (!SLOT_ATTENDANCE_SLOTS.has(slot)) {
+    res.status(400).json({ error: "slot must be 'second' or 'third'" });
+    return;
+  }
+  const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+  const force = req.body?.force === true;
+  if (entries.length === 0) {
+    res.status(400).json({ error: "entries is required" });
+    return;
+  }
+  for (const entry of entries) {
+    const prefectId = Number(entry?.prefectId);
+    const status = String(entry?.status || "");
+    if (!Number.isInteger(prefectId) || prefectId <= 0 || !SLOT_ATTENDANCE_STATUS_SET.has(status)) {
+      res.status(400).json({
+        error: "Invalid entry: prefectId must be a positive integer and status Present or Absent"
+      });
+      return;
+    }
+  }
+  const { data: savedRows, error: savedErr } = await supabase.from("slot_attendance").select("id").eq("date", date).eq("slot", slot).eq("saved", true).limit(1);
+  if (savedErr) {
+    res.status(500).json({ error: savedErr.message });
+    return;
+  }
+  if (savedRows && savedRows.length > 0 && !force) {
+    res.status(409).json({
+      error: `Attendance for this ${slot === "second" ? "11:15" : "1:30"} session has already been saved and is view-only.`
+    });
+    return;
+  }
+  const ids = [...new Set(entries.map((e) => Number(e.prefectId)))];
+  const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("id").in("id", ids);
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
+    return;
+  }
+  if (!prefectRows || prefectRows.length !== ids.length) {
+    res.status(400).json({ error: "One or more prefect ids do not exist" });
+    return;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const upsertRows = entries.map((e) => ({
+    date,
+    slot,
+    prefect_id: Number(e.prefectId),
+    status: String(e.status),
+    saved: true,
+    updated_at: now
+  }));
+  const { error: upsertErr } = await supabase.from("slot_attendance").upsert(upsertRows, { onConflict: "date,slot,prefect_id" });
+  if (upsertErr) {
+    res.status(500).json({ error: upsertErr.message });
+    return;
+  }
+  console.log(
+    `Slot attendance saved for ${date} / ${slot} (${upsertRows.length} prefects)`
+  );
+  res.json({ success: true, saved: true, count: upsertRows.length, slot });
+});
+function normalizeExcuseKey(value) {
+  return String(value || "").normalize("NFKC").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function parseExcuseTokens(text) {
+  const seen = /* @__PURE__ */ new Set();
+  const tokens = [];
+  const add = (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const key = normalizeExcuseKey(trimmed);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    tokens.push(trimmed);
+  };
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const codeRuns = line.match(/[A-Za-z]{2,}\s*\d+/g);
+    if (codeRuns && codeRuns.length >= 2) {
+      for (const run of codeRuns) add(run);
+      continue;
+    }
+    for (const part of line.split(/[,;\t]+/)) {
+      add(part);
+    }
+  }
+  return tokens;
+}
+function buildExcuseIndexes(prefects) {
+  const byExact = /* @__PURE__ */ new Map();
+  const bySurname = /* @__PURE__ */ new Map();
+  const byCodeDigits = /* @__PURE__ */ new Map();
+  const push = (map, key, id) => {
+    if (!key) return;
+    const list = map.get(key);
+    if (list) list.push(id);
+    else map.set(key, [id]);
+  };
+  for (const p of prefects) {
+    push(byExact, normalizeExcuseKey(p.name), p.id);
+    push(byExact, normalizeExcuseKey(p.pin), p.id);
+    if (p.code) {
+      const codeKey = normalizeExcuseKey(p.code);
+      push(byExact, codeKey, p.id);
+      const digits = codeKey.replace(/^[a-z]+/, "");
+      if (digits) push(byCodeDigits, digits, p.id);
+    }
+    const parts = String(p.name || "").trim().split(/\s+/);
+    const surname = parts.length ? parts[parts.length - 1] : "";
+    push(bySurname, normalizeExcuseKey(surname), p.id);
+  }
+  return { byExact, bySurname, byCodeDigits };
+}
+function resolveExcuseToken(token, indexes) {
+  const key = normalizeExcuseKey(token);
+  if (!key) return null;
+  const unique = (ids) => ids && ids.length === 1 ? ids[0] : null;
+  const exact = unique(indexes.byExact.get(key));
+  if (exact != null) return exact;
+  if (/^\d+$/.test(key)) {
+    const byDigits = unique(indexes.byCodeDigits.get(key));
+    if (byDigits != null) return byDigits;
+  }
+  const bySurname = unique(indexes.bySurname.get(key));
+  if (bySurname != null) return bySurname;
+  return null;
+}
+function canApplyExcuseStatus(status, kind) {
+  if (status === "Late") return kind === "EG";
+  return !status || status === "To be marked" || status === "Present" || status === "Traitor" || status === "Absent" || status === "ES" || status === "EG";
+}
+const MARKED_GATE_STATUSES = /* @__PURE__ */ new Set([
+  "Present",
+  "Absent",
+  "Late",
+  "EG",
+  "ES"
+]);
+app.post("/api/gate-attendance/:date/excuses", async (req, res) => {
+  const date = String(req.params.date || "");
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
+    return;
+  }
+  const esText = String(req.body?.es ?? "");
+  const egText = String(req.body?.eg ?? "");
+  const esTokens = parseExcuseTokens(esText);
+  const egTokens = parseExcuseTokens(egText);
+  if (esTokens.length === 0 && egTokens.length === 0) {
+    res.status(400).json({
+      error: "Enter at least one code, name, or PIN in ES or EG."
+    });
+    return;
+  }
+  const { data: savedRows, error: savedErr } = await supabase.from("gate_attendance").select("id").eq("date", date).eq("saved", true).limit(1);
+  if (savedErr) {
+    res.status(500).json({ error: savedErr.message });
+    return;
+  }
+  if (!savedRows || savedRows.length === 0) {
+    res.status(400).json({
+      error: "Save gate attendance before applying excuses."
+    });
+    return;
+  }
+  const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("id, name, code, pin");
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
+    return;
+  }
+  const prefects = (prefectRows || []).map((p) => ({
+    id: Number(p.id),
+    name: String(p.name || ""),
+    code: p.code == null ? null : String(p.code),
+    pin: String(p.pin || "")
+  }));
+  const { data: gateRows, error: gateErr } = await supabase.from("gate_attendance").select("prefect_id, status").eq("date", date);
+  if (gateErr) {
+    res.status(500).json({ error: gateErr.message });
+    return;
+  }
+  const statusByPrefect = /* @__PURE__ */ new Map();
+  for (const row of gateRows || []) {
+    statusByPrefect.set(Number(row.prefect_id), String(row.status));
+  }
+  const indexes = buildExcuseIndexes(prefects);
+  const next = /* @__PURE__ */ new Map();
+  for (const p of prefects) {
+    next.set(p.id, statusByPrefect.get(p.id) || "To be marked");
+  }
+  const matchedKeys = /* @__PURE__ */ new Set();
+  const appliedEsIds = /* @__PURE__ */ new Set();
+  const appliedEgIds = /* @__PURE__ */ new Set();
+  for (const token of esTokens) {
+    const id = resolveExcuseToken(token, indexes);
+    if (id == null) continue;
+    matchedKeys.add(normalizeExcuseKey(token));
+    const current = next.get(id) || "";
+    if (canApplyExcuseStatus(current, "ES")) {
+      next.set(id, "ES");
+      appliedEsIds.add(id);
+    }
+  }
+  for (const token of egTokens) {
+    const id = resolveExcuseToken(token, indexes);
+    if (id == null) continue;
+    matchedKeys.add(normalizeExcuseKey(token));
+    const current = next.get(id) || "";
+    if (canApplyExcuseStatus(current, "EG")) {
+      next.set(id, "EG");
+      appliedEgIds.add(id);
+      appliedEsIds.delete(id);
+    }
+  }
+  const unmatched = [...esTokens, ...egTokens].filter(
+    (token) => !matchedKeys.has(normalizeExcuseKey(token))
+  );
+  const appliedEs = appliedEsIds.size;
+  const appliedEg = appliedEgIds.size;
+  if (appliedEs === 0 && appliedEg === 0) {
+    res.status(400).json({
+      error: unmatched.length > 0 ? `No prefect matched: ${unmatched.slice(0, 8).join(", ")}${unmatched.length > 8 ? "\u2026" : ""}. Use code, full name, surname, or PIN.` : "No statuses were updated. Late can only be overwritten by EG.",
+      unmatched,
+      appliedEs,
+      appliedEg
+    });
+    return;
+  }
+  if (unmatched.length === 0) {
+    for (const [id, status] of next) {
+      if (!MARKED_GATE_STATUSES.has(status)) {
+        next.set(id, "Traitor");
+      }
+    }
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const upsertRows = [...next.entries()].map(([prefectId, status]) => ({
+    date,
+    prefect_id: prefectId,
+    status,
+    saved: true,
+    updated_at: now
+  }));
+  const { error: upsertErr } = await supabase.from("gate_attendance").upsert(upsertRows, { onConflict: "date,prefect_id" });
+  if (upsertErr) {
+    res.status(500).json({ error: upsertErr.message });
+    return;
+  }
+  console.log(
+    `Excuses applied for ${date}: ES=${appliedEs} EG=${appliedEg} unmatched=${unmatched.length}`
+  );
+  res.json({
+    success: true,
+    appliedEs,
+    appliedEg,
+    unmatched,
+    traitorFill: unmatched.length === 0,
+    count: upsertRows.length
+  });
+});
+function parseGeneralAttendanceBody(body) {
+  const name = String(body?.name || "").trim();
+  const date = String(body?.date || "").trim();
+  if (!name) {
+    return { ok: false, error: "name is required" };
+  }
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return { ok: false, error: "Invalid date format. Use YYYY-MM-DD." };
+  }
+  if (body?.entries !== void 0 && !Array.isArray(body.entries)) {
+    return { ok: false, error: "entries must be an array" };
+  }
+  const raw = Array.isArray(body?.entries) ? body.entries : [];
+  const parsed = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of raw) {
+    const prefectId = Number(entry?.prefectId);
+    const status = String(entry?.status || "");
+    if (!Number.isInteger(prefectId) || prefectId <= 0 || !GATE_STATUS_SET.has(status)) {
+      return {
+        ok: false,
+        error: "Invalid entry: prefectId must be a positive integer and status one of Present, Absent, Late, EG, ES, Traitor, To be marked"
+      };
+    }
+    if (seen.has(prefectId)) {
+      return { ok: false, error: `Duplicate prefectId ${prefectId}` };
+    }
+    seen.add(prefectId);
+    parsed.push({ prefectId, status });
+  }
+  return { ok: true, name, date, entries: parsed };
+}
+async function assertPrefectIdsExist(ids) {
+  if (ids.length === 0) return null;
+  const unique = [...new Set(ids)];
+  const { data, error } = await supabase.from("prefects").select("id").in("id", unique);
+  if (error) return error.message;
+  if (!data || data.length !== unique.length) {
+    return "One or more prefect ids do not exist";
+  }
+  return null;
+}
+async function upsertGeneralAttendanceEntries(recordId, entries) {
+  if (entries.length === 0) return null;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const rows = entries.map((e) => ({
+    record_id: recordId,
+    prefect_id: e.prefectId,
+    status: e.status,
+    updated_at: now
+  }));
+  const { error } = await supabase.from("general_attendance_entries").upsert(rows, { onConflict: "record_id,prefect_id" });
+  return error ? error.message : null;
+}
+app.get("/api/general-attendance", async (_req, res) => {
+  const { data: records, error: recordsErr } = await supabase.from("general_attendance").select("id, name, date, created_at").order("date", { ascending: false }).order("id", { ascending: false });
+  if (recordsErr) {
+    res.status(500).json({ error: recordsErr.message });
+    return;
+  }
+  const { data: entryRows, error: entriesErr } = await supabase.from("general_attendance_entries").select("record_id");
+  if (entriesErr) {
+    res.status(500).json({ error: entriesErr.message });
+    return;
+  }
+  const counts = /* @__PURE__ */ new Map();
+  for (const row of entryRows || []) {
+    const id = Number(row.record_id);
+    counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  res.json({
+    records: (records || []).map((r) => ({
+      id: r.id,
+      name: r.name,
+      date: r.date,
+      prefectCount: counts.get(r.id) || 0,
+      createdAt: r.created_at
+    }))
+  });
+});
+app.get("/api/general-attendance/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { data: record, error: recordErr } = await supabase.from("general_attendance").select("*").eq("id", id).maybeSingle();
+  if (recordErr) {
+    res.status(500).json({ error: recordErr.message });
+    return;
+  }
+  if (!record) {
+    res.status(404).json({ error: "General attendance record not found" });
+    return;
+  }
+  const { data: prefects, error: prefectErr } = await supabase.from("prefects").select("id, pin, name, class, code").order("name", { ascending: true });
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
+    return;
+  }
+  const { data: entryRows, error: entriesErr } = await supabase.from("general_attendance_entries").select("prefect_id, status").eq("record_id", id);
+  if (entriesErr) {
+    res.status(500).json({ error: entriesErr.message });
+    return;
+  }
+  const statusByPrefect = /* @__PURE__ */ new Map();
+  for (const row of entryRows || []) {
+    statusByPrefect.set(row.prefect_id, row.status);
+  }
+  res.json({
+    id: record.id,
+    name: record.name,
+    date: record.date,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
+    entries: (prefects || []).map((p) => ({
+      prefectId: p.id,
+      pin: p.pin,
+      name: p.name,
+      class: p.class || null,
+      code: p.code || null,
+      status: statusByPrefect.get(p.id) || "To be marked"
+    }))
+  });
+});
+app.post("/api/general-attendance", async (req, res) => {
+  const parsed = parseGeneralAttendanceBody(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const prefectErr = await assertPrefectIdsExist(parsed.entries.map((e) => e.prefectId));
+  if (prefectErr) {
+    const status = prefectErr.startsWith("One or more") ? 400 : 500;
+    res.status(status).json({ error: prefectErr });
+    return;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const { data: record, error: insertErr } = await supabase.from("general_attendance").insert({ name: parsed.name, date: parsed.date, updated_at: now }).select().single();
+  if (insertErr || !record) {
+    res.status(500).json({ error: insertErr?.message || "Failed to create record" });
+    return;
+  }
+  const upsertErr = await upsertGeneralAttendanceEntries(record.id, parsed.entries);
+  if (upsertErr) {
+    res.status(500).json({ error: upsertErr });
+    return;
+  }
+  console.log(`General attendance created: ${record.id} (${parsed.entries.length} prefects)`);
+  res.status(201).json({
+    success: true,
+    id: record.id,
+    name: record.name,
+    date: record.date,
+    count: parsed.entries.length
+  });
+});
+app.put("/api/general-attendance/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const parsed = parseGeneralAttendanceBody(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const { data: existing, error: fetchErr } = await supabase.from("general_attendance").select("id").eq("id", id).maybeSingle();
+  if (fetchErr) {
+    res.status(500).json({ error: fetchErr.message });
+    return;
+  }
+  if (!existing) {
+    res.status(404).json({ error: "General attendance record not found" });
+    return;
+  }
+  const prefectErr = await assertPrefectIdsExist(parsed.entries.map((e) => e.prefectId));
+  if (prefectErr) {
+    const status = prefectErr.startsWith("One or more") ? 400 : 500;
+    res.status(status).json({ error: prefectErr });
+    return;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const { error: updateErr } = await supabase.from("general_attendance").update({ name: parsed.name, date: parsed.date, updated_at: now }).eq("id", id);
+  if (updateErr) {
+    res.status(500).json({ error: updateErr.message });
+    return;
+  }
+  const upsertErr = await upsertGeneralAttendanceEntries(id, parsed.entries);
+  if (upsertErr) {
+    res.status(500).json({ error: upsertErr });
+    return;
+  }
+  console.log(`General attendance updated: ${id} (${parsed.entries.length} prefects)`);
+  res.json({
+    success: true,
+    id,
+    name: parsed.name,
+    date: parsed.date,
+    count: parsed.entries.length
+  });
 });
 app.get("/api/gate-sheet", async (_req, res) => {
   const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("*").order("name", { ascending: true });
@@ -1328,6 +1858,7 @@ app.delete("/api/prefects/:id", async (req, res) => {
   await supabase.from("prefects").delete().eq("id", id);
   await supabase.from("attendance_records").delete().eq("pin", prefect.pin);
   await supabase.from("gate_attendance").delete().eq("prefect_id", id);
+  await supabase.from("slot_attendance").delete().eq("prefect_id", id);
   await supabase.from("gate_sheet").delete().eq("prefect_id", id);
   for (let i = attendanceLog.length - 1; i >= 0; i--) {
     if (attendanceLog[i].PIN === prefect.pin) {

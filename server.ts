@@ -1422,17 +1422,21 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
     }
 
     // Same for saved 11:15 / 1:30 slot attendance.
+    // Soft-fail if the migration hasn't been applied yet so the dates
+    // list still works from fingerprint + gate attendance alone.
     const { data: slotAttRows, error: slotAttListErr } = await supabase
         .from("slot_attendance")
         .select("date, prefect_id")
         .eq("saved", true);
 
     if (slotAttListErr) {
-        res.status(500).json({ error: slotAttListErr.message });
-        return;
+        console.error(
+            "slot_attendance list query failed (is the migration applied?):",
+            slotAttListErr.message
+        );
     }
 
-    for (const row of slotAttRows || []) {
+    for (const row of slotAttListErr ? [] : slotAttRows || []) {
         let bucket = gateMap.get(row.date);
         if (!bucket) {
             bucket = { pins: new Set(), hasGate: true };
@@ -1624,19 +1628,28 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     }));
 
     // Present/Absent for 11:15 (second) and 1:30 (third) sessions.
+    // Soft-fail if slot_attendance isn't migrated yet: still return the
+    // morning-prefect roster so the tabs aren't blank; save will error
+    // until the table exists.
     const { data: slotRows, error: slotAttErr } = await supabase
         .from("slot_attendance")
         .select("*")
         .eq("date", date);
 
     if (slotAttErr) {
-        res.status(500).json({ error: slotAttErr.message });
-        return;
+        console.error(
+            "slot_attendance query failed (is the migration applied?):",
+            slotAttErr.message
+        );
     }
 
-    const slotList = slotRows || [];
-    const morningPins = new Set(slots.morning.map((e: any) => e.pin as string));
-    const morningPrefects = prefects.filter((p: any) => morningPins.has(p.pin));
+    const slotList = slotAttErr ? [] : slotRows || [];
+    const morningPins = new Set(
+        slots.morning.map((e: any) => String(e.pin))
+    );
+    const morningPrefects = prefects.filter((p: any) =>
+        morningPins.has(String(p.pin))
+    );
 
     const buildSlotAttendance = (slot: AttendanceSlot) => {
         const rowsForSlot = slotList.filter((r: any) => r.slot === slot);
@@ -1644,11 +1657,11 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         const saved =
             rowsForSlot.length > 0 && rowsForSlot.every((r: any) => r.saved);
         const timeByPin = new Map(
-            (slots[slot] || []).map((e: any) => [e.pin, e.time as string])
+            (slots[slot] || []).map((e: any) => [String(e.pin), e.time as string])
         );
         // Only morning check-in prefects appear on 11:15 / 1:30 tabs.
         const entries = morningPrefects.map((p: any) => {
-            const time = timeByPin.get(p.pin) || null;
+            const time = timeByPin.get(String(p.pin)) || null;
             return {
                 prefectId: p.id,
                 pin: p.pin,

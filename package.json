@@ -8,7 +8,7 @@
   "main": "server.ts",
   "scripts": {
     "start": "tsx server.ts",
-    "start:node": "node server.js",
+    "start:node": "npm run build:js && node server.js",
     "dev": "tsx watch server.ts",
     "build:js": "esbuild server.ts --platform=node --format=cjs --outfile=server.js --packages=external",
     "test": "echo \"Error: no test specified\" && exit 1",
