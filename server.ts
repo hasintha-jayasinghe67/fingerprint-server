@@ -2250,11 +2250,59 @@ app.post("/api/gate-attendance/:date/excuses", async (req: Request, res: Respons
         return;
     }
 
-    // Traitor-fill only when every pasted token matched.
+    // Leftover fill only when every pasted token matched:
+    //   no morning sign-in        → Traitor
+    //   no gate duty on this day  → Present
+    //   gate duty, signed in      → left for the gate marker
     if (unmatched.length === 0) {
-        for (const [id, status] of next) {
-            if (!MARKED_GATE_STATUSES.has(status)) {
-                next.set(id, "Traitor");
+        const dayOfWeek = dayOfWeekForDate(date);
+        const gateDutyIds = new Set<number>();
+        if (dayOfWeek >= 1 && dayOfWeek <= 5) {
+            const { data: dutyRows, error: dutyErr } = await supabase
+                .from("gate_sheet")
+                .select("prefect_id")
+                .eq("day_of_week", dayOfWeek);
+
+            if (dutyErr) {
+                res.status(500).json({ error: dutyErr.message });
+                return;
+            }
+            for (const row of dutyRows || []) {
+                gateDutyIds.add(Number((row as any).prefect_id));
+            }
+        }
+
+        let scanRows: any[];
+        try {
+            scanRows = await fetchAllRows((from, to) =>
+                supabase
+                    .from("attendance_records")
+                    .select("pin, time")
+                    .eq("date", date)
+                    .range(from, to)
+            );
+        } catch (err: any) {
+            res.status(500).json({ error: err.message || String(err) });
+            return;
+        }
+
+        const morningPins = new Set<string>();
+        for (const row of scanRows) {
+            if (classifySignInSlot(row.time) === "morning") {
+                morningPins.add(String(row.pin));
+            }
+        }
+
+        for (const p of prefects) {
+            const status = next.get(p.id) || "To be marked";
+            if (MARKED_GATE_STATUSES.has(status)) continue;
+
+            if (!morningPins.has(String(p.pin))) {
+                next.set(p.id, "Traitor");
+            } else if (!gateDutyIds.has(p.id)) {
+                next.set(p.id, "Present");
+            } else {
+                next.set(p.id, "To be marked");
             }
         }
     }
