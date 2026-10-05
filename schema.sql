@@ -6,6 +6,8 @@
 --
 -- Tables:
 --   prefects            House prefects (name, class, code, PIN, batch)
+--   prefect_suspensions Date ranges during which a prefect is
+--                       suspended (must sign in 15 min early)
 --   batches             Groups of house prefects with a morning
 --                       sign-in time and optional Extended flag
 --   attendance_records  Raw fingerprint/attendance events pushed by
@@ -25,6 +27,9 @@
 --                       attendance record
 --   slot_attendance     Saved Present/Absent for 11:15 (second) and
 --                       1:30 (third) sign-in sessions per prefect/date
+--   tie_duties          Tie-duty assignments (duty date, count,
+--                       source batches)
+--   tie_duty_members    Prefects randomly selected for each tie duty
 
 -- -----------------------------------------------------------
 -- prefects
@@ -46,7 +51,6 @@ CREATE TABLE IF NOT EXISTS prefects (
 
 -- Older installs: add the class column without dropping data.
 ALTER TABLE prefects ADD COLUMN IF NOT EXISTS class TEXT;
-
 -- -----------------------------------------------------------
 -- batches
 -- -----------------------------------------------------------
@@ -68,6 +72,29 @@ ALTER TABLE prefects ADD COLUMN IF NOT EXISTS batch_id BIGINT
     REFERENCES batches(id) ON DELETE SET NULL;
 
 CREATE INDEX IF NOT EXISTS idx_prefects_batch ON prefects(batch_id);
+
+-- -----------------------------------------------------------
+-- prefect_suspensions
+-- -----------------------------------------------------------
+-- A prefect is suspended on date D when start_date <= D and
+-- (end_date IS NULL OR end_date >= D). Both dates are inclusive;
+-- NULL end_date means ongoing. While suspended, the morning
+-- sign-in deadline is 15 minutes earlier. Ranges for the same
+-- prefect must not overlap (enforced by the server).
+
+CREATE TABLE IF NOT EXISTS prefect_suspensions (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    prefect_id  BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    start_date  TEXT NOT NULL,                     -- 'YYYY-MM-DD'
+    end_date    TEXT,                              -- 'YYYY-MM-DD', NULL = ongoing
+    reason      TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT prefect_suspensions_range_check
+        CHECK (end_date IS NULL OR end_date >= start_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_prefect_suspensions_prefect
+    ON prefect_suspensions(prefect_id);
 
 -- -----------------------------------------------------------
 -- attendance_records
@@ -226,6 +253,45 @@ CREATE INDEX IF NOT EXISTS idx_slot_attendance_date_slot
     ON slot_attendance(date, slot);
 
 -- -----------------------------------------------------------
+-- tie_duties / tie_duty_members
+-- -----------------------------------------------------------
+-- One tie_duties row per "Assign" click on the Tie Duties page;
+-- tie_duty_members holds the selected prefects: everyone suspended on
+-- duty_date (was_suspended = TRUE) plus random picks. Batch and
+-- prefect details are snapshotted so history survives renames and
+-- deletions (prefect_id is set to NULL when a prefect is deleted).
+
+CREATE TABLE IF NOT EXISTS tie_duties (
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    duty_date      TEXT NOT NULL,                  -- 'YYYY-MM-DD'
+    prefect_count  INTEGER NOT NULL CHECK (prefect_count > 0),
+    batch_ids      BIGINT[] NOT NULL DEFAULT '{}',
+    batch_names    TEXT[] NOT NULL DEFAULT '{}',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tie_duties_date ON tie_duties(duty_date);
+
+CREATE TABLE IF NOT EXISTS tie_duty_members (
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tie_duty_id    BIGINT NOT NULL REFERENCES tie_duties(id) ON DELETE CASCADE,
+    prefect_id     BIGINT REFERENCES prefects(id) ON DELETE SET NULL,
+    prefect_name   TEXT NOT NULL,
+    prefect_pin    TEXT NOT NULL,
+    prefect_code   TEXT,
+    prefect_class  TEXT,
+    batch_name     TEXT,
+    was_suspended  BOOLEAN NOT NULL DEFAULT FALSE, -- included automatically
+    UNIQUE (tie_duty_id, prefect_id)
+);
+
+ALTER TABLE tie_duty_members
+    ADD COLUMN IF NOT EXISTS was_suspended BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE INDEX IF NOT EXISTS idx_tie_duty_members_duty
+    ON tie_duty_members(tie_duty_id);
+
+-- -----------------------------------------------------------
 -- (Optional) Row-level security policies
 -- -----------------------------------------------------------
 -- The service_role key bypasses RLS, so these are only needed
@@ -233,6 +299,7 @@ CREATE INDEX IF NOT EXISTS idx_slot_attendance_date_slot
 
 ALTER TABLE prefects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE batches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE prefect_suspensions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE attendance_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gate_attendance ENABLE ROW LEVEL SECURITY;
@@ -240,11 +307,16 @@ ALTER TABLE gate_sheet ENABLE ROW LEVEL SECURITY;
 ALTER TABLE general_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE general_attendance_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE slot_attendance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tie_duties ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tie_duty_members ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "Allow all for service_role" ON prefects
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON batches
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON prefect_suspensions
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON attendance_records
@@ -266,4 +338,10 @@ CREATE POLICY "Allow all for service_role" ON general_attendance_entries
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON slot_attendance
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON tie_duties
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON tie_duty_members
     FOR ALL USING (auth.role() = 'service_role');
