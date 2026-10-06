@@ -22,6 +22,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var import_dotenv = __toESM(require("dotenv"));
 var import_express = __toESM(require("express"));
+var import_crypto = require("crypto");
 var import_supabase_js = require("@supabase/supabase-js");
 import_dotenv.default.config();
 const app = (0, import_express.default)();
@@ -93,6 +94,7 @@ function parseKeyValueFields(line) {
 const SECOND_SLOT_AT = "10:50:00";
 const THIRD_SLOT_AT = "13:00:00";
 const NON_GATE_MORNING_THRESHOLD = "07:00:00";
+const SUSPENDED_EARLY_MINUTES = 15;
 const TIME_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const GATE_STATUS_SET = /* @__PURE__ */ new Set([
   "Present",
@@ -115,22 +117,25 @@ function morningThreshold(morningSigninTime) {
   const t = String(morningSigninTime || "07:30").trim();
   return t.length === 5 ? `${t}:00` : t;
 }
-function morningLateThreshold(hasGateAssignment, batch) {
-  if (!batch) return NON_GATE_MORNING_THRESHOLD;
-  if (batch.extended || hasGateAssignment) {
-    return morningThreshold(batch.morningSigninTime);
-  }
-  return NON_GATE_MORNING_THRESHOLD;
+function subtractMinutes(time, minutes) {
+  const [h, m, s] = time.split(":").map(Number);
+  const total = Math.max(0, h * 3600 + m * 60 + (s || 0) - minutes * 60);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(Math.floor(total / 3600))}:${pad(Math.floor(total % 3600 / 60))}:${pad(total % 60)}`;
+}
+function morningLateThreshold(hasGateAssignment, batch, suspended = false) {
+  const base = batch && (batch.extended || hasGateAssignment) ? morningThreshold(batch.morningSigninTime) : NON_GATE_MORNING_THRESHOLD;
+  return suspended ? subtractMinutes(base, SUSPENDED_EARLY_MINUTES) : base;
 }
 function dayOfWeekForDate(date) {
   const [y, m, d] = date.split("-").map(Number);
   const jsDow = new Date(y, m - 1, d).getDay();
   return jsDow === 0 ? 7 : jsDow;
 }
-function isMorningScanLate(time, hasGateAssignment, batch) {
+function isMorningScanLate(time, hasGateAssignment, batch, suspended = false) {
   const t = String(time || "00:00:00");
   if (classifySignInSlot(t) !== "morning") return false;
-  return t > morningLateThreshold(hasGateAssignment, batch);
+  return t > morningLateThreshold(hasGateAssignment, batch, suspended);
 }
 async function loadBatchMap() {
   const { data, error } = await supabase.from("batches").select("id, morning_signin_time, extended");
@@ -148,6 +153,32 @@ function batchForPrefect(prefect, batchMap) {
   const id = prefect.batch_id;
   if (id == null) return null;
   return batchMap.get(id) ?? null;
+}
+const DATE_YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+async function loadSuspensionMap() {
+  const map = /* @__PURE__ */ new Map();
+  const { data, error } = await supabase.from("prefect_suspensions").select("prefect_id, start_date, end_date");
+  if (error) {
+    console.error(
+      "prefect_suspensions query failed (is the migration applied?):",
+      error.message
+    );
+    return map;
+  }
+  for (const row of data || []) {
+    const list = map.get(row.prefect_id) || [];
+    list.push({ startDate: row.start_date, endDate: row.end_date ?? null });
+    map.set(row.prefect_id, list);
+  }
+  return map;
+}
+function isSuspendedOn(prefectId, date, suspensionMap) {
+  return (suspensionMap.get(prefectId) || []).some(
+    (s) => s.startDate <= date && (s.endDate === null || s.endDate >= date)
+  );
+}
+function rangesOverlap(a, b) {
+  return a.startDate <= (b.endDate ?? "9999-12-31") && b.startDate <= (a.endDate ?? "9999-12-31");
 }
 function parsePrefectIds(raw) {
   if (!Array.isArray(raw)) return null;
@@ -632,6 +663,7 @@ app.get("/api/attendance", async (req, res) => {
   const dateFilter = String(req.query.date || "");
   const pinFilter = String(req.query.pin || "");
   const batchMap = await loadBatchMap();
+  const suspensionMap = await loadSuspensionMap();
   const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("id, pin, batch_id");
   if (prefectErr) {
     res.status(500).json({ error: prefectErr.message });
@@ -678,6 +710,9 @@ app.get("/api/attendance", async (req, res) => {
       const hasGateAssignment = gateDutyKeys.has(
         `${dow}:${prefect.id}`
       );
+      const batch = batchForPrefect(prefect, batchMap);
+      const suspended = isSuspendedOn(prefect.id, row.date, suspensionMap);
+      const isMorning = classifySignInSlot(row.time) === "morning";
       return {
         pin: row.pin,
         name: row.name || user?.Name || null,
@@ -690,8 +725,11 @@ app.get("/api/attendance", async (req, res) => {
         late: isMorningScanLate(
           row.time,
           hasGateAssignment,
-          batchForPrefect(prefect, batchMap)
-        )
+          batch,
+          suspended
+        ),
+        suspended,
+        deadline: isMorning ? morningLateThreshold(hasGateAssignment, batch, suspended) : null
       };
     })
   });
@@ -774,6 +812,7 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     return;
   }
   const batchMap = await loadBatchMap();
+  const suspensionMap = await loadSuspensionMap();
   const { data: batchRows } = await supabase.from("batches").select("id, name, morning_signin_time, extended").order("name", { ascending: true });
   const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("*").order("name", { ascending: true });
   if (prefectErr) {
@@ -817,6 +856,7 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     seen[slot].add(row.pin);
     const hasGateAssignment = gateAssignmentByPrefect.has(prefect.id);
     const batch = batchForPrefect(prefect, batchMap);
+    const suspended = isSuspendedOn(prefect.id, date, suspensionMap);
     slots[slot].push({
       prefectId: prefect.id,
       pin: row.pin,
@@ -826,7 +866,9 @@ app.get("/api/attendance/date/:date", async (req, res) => {
       registered: !!prefect.registered,
       batchId: prefect.batch_id ?? null,
       time: row.time,
-      late: slot === "morning" ? isMorningScanLate(row.time, hasGateAssignment, batch) : false
+      late: slot === "morning" ? isMorningScanLate(row.time, hasGateAssignment, batch, suspended) : false,
+      suspended,
+      deadline: slot === "morning" ? morningLateThreshold(hasGateAssignment, batch, suspended) : null
     });
   }
   const { data: gateRows, error: gateErr } = await supabase.from("gate_attendance").select("*").eq("date", date);
@@ -1795,6 +1837,195 @@ app.delete("/api/batches/:id", async (req, res) => {
   }
   res.json({ success: true });
 });
+function serializeTieDuty(row) {
+  return {
+    id: row.id,
+    dutyDate: row.duty_date,
+    prefectCount: row.prefect_count,
+    batchNames: row.batch_names || [],
+    createdAt: row.created_at,
+    members: (row.tie_duty_members || []).map((m) => ({
+      prefectId: m.prefect_id ?? null,
+      name: m.prefect_name,
+      pin: m.prefect_pin,
+      code: m.prefect_code ?? null,
+      class: m.prefect_class ?? null,
+      batchName: m.batch_name ?? null,
+      wasSuspended: !!m.was_suspended
+    })).sort((a, b) => a.name.localeCompare(b.name))
+  };
+}
+app.get("/api/tie-duties", async (_req, res) => {
+  const { data, error } = await supabase.from("tie_duties").select("*, tie_duty_members(*)").order("duty_date", { ascending: false }).order("created_at", { ascending: false });
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  res.json({ tieDuties: (data || []).map(serializeTieDuty) });
+});
+async function loadTieDutyPool(body) {
+  const dutyDate = String(body?.dutyDate || "").trim();
+  const count = Number(body?.count);
+  const batchIds = parsePrefectIds(body?.batchIds);
+  if (!DATE_YMD_RE.test(dutyDate)) {
+    return { status: 400, error: "Duty date must be in YYYY-MM-DD format" };
+  }
+  if (!Number.isInteger(count) || count < 1) {
+    return { status: 400, error: "Number of house prefects must be a positive whole number" };
+  }
+  if (!batchIds || batchIds.length === 0) {
+    return { status: 400, error: "Select at least one batch" };
+  }
+  const { data: batchRows, error: batchErr } = await supabase.from("batches").select("id, name");
+  if (batchErr) return { status: 500, error: batchErr.message };
+  const batchNameById = new Map(
+    (batchRows || []).map((b) => [b.id, b.name])
+  );
+  if (batchIds.some((id) => !batchNameById.has(id))) {
+    return { status: 400, error: "One or more selected batches no longer exist" };
+  }
+  const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("id, name, pin, code, class, batch_id").order("name", { ascending: true });
+  if (prefectErr) return { status: 500, error: prefectErr.message };
+  const suspensionMap = await loadSuspensionMap();
+  const selectedBatches = new Set(batchIds);
+  const suspended = [];
+  const pool = [];
+  for (const p of prefectRows || []) {
+    if (isSuspendedOn(p.id, dutyDate, suspensionMap)) suspended.push(p);
+    else if (p.batch_id != null && selectedBatches.has(p.batch_id)) pool.push(p);
+  }
+  return {
+    dutyDate,
+    count,
+    batchIds,
+    batchNameById,
+    suspended,
+    pool,
+    randomCount: Math.max(0, count - suspended.length)
+  };
+}
+function tieDutyCandidate(p, batchNameById, wasSuspended) {
+  return {
+    prefectId: p.id,
+    name: p.name,
+    pin: p.pin,
+    code: p.code ?? null,
+    class: p.class ?? null,
+    batchName: batchNameById.get(p.batch_id) ?? null,
+    wasSuspended
+  };
+}
+app.post("/api/tie-duties/draw", async (req, res) => {
+  const loaded = await loadTieDutyPool(req.body);
+  if ("error" in loaded) {
+    res.status(loaded.status).json({ error: loaded.error });
+    return;
+  }
+  const { batchNameById, suspended, pool, randomCount } = loaded;
+  const exclude = new Set(parsePrefectIds(req.body?.excludePrefectIds) || []);
+  const candidates = pool.filter((p) => !exclude.has(p.id));
+  if (randomCount > candidates.length) {
+    const n = candidates.length;
+    res.status(400).json({
+      error: exclude.size > 0 ? `Only ${n} house prefect${n === 1 ? " hasn't" : "s haven't"} been drawn already \u2014 not enough to reassign ${randomCount}` : `Only ${n} non-suspended house prefect${n === 1 ? " is" : "s are"} in the selected batches, but ${randomCount} ${randomCount === 1 ? "is" : "are"} needed alongside the ${suspended.length} suspended`
+    });
+    return;
+  }
+  for (let i = 0; i < randomCount; i++) {
+    const j = i + (0, import_crypto.randomInt)(candidates.length - i);
+    [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+  }
+  res.json({
+    members: [
+      ...suspended.map((p) => tieDutyCandidate(p, batchNameById, true)),
+      ...candidates.slice(0, randomCount).map((p) => tieDutyCandidate(p, batchNameById, false))
+    ].sort((a, b) => a.name.localeCompare(b.name)),
+    randomCount,
+    remaining: candidates.length - randomCount
+  });
+});
+app.post("/api/tie-duties", async (req, res) => {
+  const loaded = await loadTieDutyPool(req.body);
+  if ("error" in loaded) {
+    res.status(loaded.status).json({ error: loaded.error });
+    return;
+  }
+  const { dutyDate, batchIds, batchNameById, suspended, pool, randomCount } = loaded;
+  const prefectIds = parsePrefectIds(req.body?.prefectIds);
+  if (!prefectIds) {
+    res.status(400).json({ error: "prefectIds is required" });
+    return;
+  }
+  const chosen = new Set(prefectIds);
+  const missing = suspended.filter((p) => !chosen.has(p.id));
+  if (missing.length > 0) {
+    res.status(400).json({
+      error: `${missing.map((p) => p.name).join(", ")} ${missing.length === 1 ? "is" : "are"} suspended on this date and must be on duty. Assign again.`
+    });
+    return;
+  }
+  const suspendedIds = new Set(suspended.map((p) => p.id));
+  const randomIds = prefectIds.filter((id) => !suspendedIds.has(id));
+  if (randomIds.length !== randomCount) {
+    res.status(400).json({ error: "Selected prefects don't match the number requested. Assign again." });
+    return;
+  }
+  const poolById = new Map(pool.map((p) => [p.id, p]));
+  const randomPicked = randomIds.map((id) => poolById.get(id));
+  if (randomPicked.some((p) => !p)) {
+    res.status(400).json({
+      error: "One or more selected prefects are no longer in the selected batches. Assign again."
+    });
+    return;
+  }
+  const selected = [
+    ...suspended.map((p) => ({ p, wasSuspended: true })),
+    ...randomPicked.map((p) => ({ p, wasSuspended: false }))
+  ];
+  const count = selected.length;
+  const { data: duty, error: dutyErr } = await supabase.from("tie_duties").insert({
+    duty_date: dutyDate,
+    prefect_count: count,
+    batch_ids: batchIds,
+    batch_names: batchIds.map((id) => batchNameById.get(id))
+  }).select().single();
+  if (dutyErr || !duty) {
+    res.status(500).json({ error: dutyErr?.message || "Failed to record tie duty" });
+    return;
+  }
+  const { error: membersErr } = await supabase.from("tie_duty_members").insert(
+    selected.map(({ p, wasSuspended }) => ({
+      tie_duty_id: duty.id,
+      prefect_id: p.id,
+      prefect_name: p.name,
+      prefect_pin: p.pin,
+      prefect_code: p.code,
+      prefect_class: p.class,
+      batch_name: batchNameById.get(p.batch_id) ?? null,
+      was_suspended: wasSuspended
+    }))
+  );
+  if (membersErr) {
+    await supabase.from("tie_duties").delete().eq("id", duty.id);
+    res.status(500).json({ error: membersErr.message });
+    return;
+  }
+  const { data: full } = await supabase.from("tie_duties").select("*, tie_duty_members(*)").eq("id", duty.id).single();
+  res.status(201).json({ tieDuty: serializeTieDuty(full || duty) });
+});
+app.delete("/api/tie-duties/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { error } = await supabase.from("tie_duties").delete().eq("id", id);
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  res.json({ success: true });
+});
 app.get("/api/prefects", async (_req, res) => {
   const { data: rows, error } = await supabase.from("prefects").select("*").order("name", { ascending: true });
   if (error) {
@@ -1970,6 +2201,120 @@ app.post("/api/prefects/:id/unregister-device", async (req, res) => {
     pin: prefect.pin,
     deviceSN
   });
+});
+function serializeSuspension(row) {
+  return {
+    id: row.id,
+    prefectId: row.prefect_id,
+    startDate: row.start_date,
+    endDate: row.end_date ?? null,
+    reason: row.reason ?? null,
+    createdAt: row.created_at
+  };
+}
+async function validateSuspension(prefectId, startDate, endDate, ignoreId) {
+  if (!DATE_YMD_RE.test(startDate)) {
+    return { error: "startDate must be in YYYY-MM-DD format" };
+  }
+  if (endDate !== null && !DATE_YMD_RE.test(endDate)) {
+    return { error: "endDate must be in YYYY-MM-DD format" };
+  }
+  if (endDate !== null && endDate < startDate) {
+    return { error: "endDate cannot be before startDate" };
+  }
+  const range = { startDate, endDate };
+  const { data: existing, error } = await supabase.from("prefect_suspensions").select("id, start_date, end_date").eq("prefect_id", prefectId);
+  if (error) return { error: error.message };
+  const clash = (existing || []).find(
+    (s) => s.id !== ignoreId && rangesOverlap(range, { startDate: s.start_date, endDate: s.end_date ?? null })
+  );
+  if (clash) {
+    return {
+      error: `Overlaps an existing suspension (${clash.start_date} to ${clash.end_date ?? "ongoing"})`
+    };
+  }
+  return { range };
+}
+app.get("/api/suspensions", async (req, res) => {
+  let query = supabase.from("prefect_suspensions").select("*").order("start_date", { ascending: false });
+  if (req.query.prefectId) {
+    query = query.eq("prefect_id", Number(req.query.prefectId));
+  }
+  const { data, error } = await query;
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  res.json({
+    today: getSriLankanTimeString().slice(0, 10),
+    suspensions: (data || []).map(serializeSuspension)
+  });
+});
+app.post("/api/prefects/:id/suspensions", async (req, res) => {
+  const prefectId = Number(req.params.id);
+  if (!prefectId) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { data: prefect } = await supabase.from("prefects").select("id").eq("id", prefectId).maybeSingle();
+  if (!prefect) {
+    res.status(404).json({ error: "Prefect not found" });
+    return;
+  }
+  const startDate = String(req.body?.startDate || "").trim();
+  const endDate = req.body?.endDate ? String(req.body.endDate).trim() : null;
+  const reason = req.body?.reason ? String(req.body.reason).trim() : null;
+  const result = await validateSuspension(prefectId, startDate, endDate, null);
+  if ("error" in result) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  const { data, error } = await supabase.from("prefect_suspensions").insert({ prefect_id: prefectId, start_date: startDate, end_date: endDate, reason }).select().single();
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  res.status(201).json({ suspension: serializeSuspension(data) });
+});
+app.put("/api/suspensions/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { data: existing } = await supabase.from("prefect_suspensions").select("*").eq("id", id).maybeSingle();
+  if (!existing) {
+    res.status(404).json({ error: "Suspension not found" });
+    return;
+  }
+  const body = req.body || {};
+  const startDate = body.startDate !== void 0 ? String(body.startDate || "").trim() : existing.start_date;
+  const endDate = body.endDate !== void 0 ? body.endDate ? String(body.endDate).trim() : null : existing.end_date ?? null;
+  const reason = body.reason !== void 0 ? body.reason ? String(body.reason).trim() : null : existing.reason ?? null;
+  const result = await validateSuspension(existing.prefect_id, startDate, endDate, id);
+  if ("error" in result) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  const { data, error } = await supabase.from("prefect_suspensions").update({ start_date: startDate, end_date: endDate, reason }).eq("id", id).select().single();
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  res.json({ suspension: serializeSuspension(data) });
+});
+app.delete("/api/suspensions/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { error } = await supabase.from("prefect_suspensions").delete().eq("id", id);
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  res.json({ success: true });
 });
 app.post("/api/debug/command", (req, res) => {
   const command = String(req.body?.command || "").trim();
