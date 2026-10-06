@@ -27,6 +27,8 @@
 --                       attendance record
 --   slot_attendance     Saved Present/Absent for 11:15 (second) and
 --                       1:30 (third) sign-in sessions per prefect/date
+--   late_excusals       Late morning sign-ins excused on the spot
+--                       (one per prefect per date)
 --   tie_duties          Tie-duty assignments (duty date, count,
 --                       source batches)
 --   tie_duty_members    Prefects randomly selected for each tie duty
@@ -253,6 +255,23 @@ CREATE INDEX IF NOT EXISTS idx_slot_attendance_date_slot
     ON slot_attendance(date, slot);
 
 -- -----------------------------------------------------------
+-- late_excusals
+-- -----------------------------------------------------------
+-- A late morning sign-in excused on the spot from the daily
+-- attendance log. While a row exists, that prefect's scans on
+-- that date are reported with late = false.
+
+CREATE TABLE IF NOT EXISTS late_excusals (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    prefect_id  BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    date        TEXT NOT NULL,                     -- 'YYYY-MM-DD'
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (prefect_id, date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_late_excusals_date ON late_excusals(date);
+
+-- -----------------------------------------------------------
 -- tie_duties / tie_duty_members
 -- -----------------------------------------------------------
 -- One tie_duties row per "Assign" click on the Tie Duties page;
@@ -307,6 +326,7 @@ ALTER TABLE gate_sheet ENABLE ROW LEVEL SECURITY;
 ALTER TABLE general_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE general_attendance_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE slot_attendance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE late_excusals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duties ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duty_members ENABLE ROW LEVEL SECURITY;
 
@@ -338,6 +358,9 @@ CREATE POLICY "Allow all for service_role" ON general_attendance_entries
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON slot_attendance
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON late_excusals
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON tie_duties

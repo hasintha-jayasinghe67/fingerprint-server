@@ -405,6 +405,26 @@ function isSuspendedOn(
     );
 }
 
+/**
+ * Late excusals granted on the spot, as a set of "prefectId:YYYY-MM-DD".
+ * Pass a date to load just that day. Soft-fails to an empty set if
+ * late_excusals isn't migrated yet.
+ */
+async function loadLateExcusals(date?: string): Promise<Set<string>> {
+    let query = supabase.from("late_excusals").select("prefect_id, date");
+    if (date) query = query.eq("date", date);
+
+    const { data, error } = await query;
+    if (error) {
+        console.error(
+            "late_excusals query failed (is the migration applied?):",
+            error.message
+        );
+        return new Set();
+    }
+    return new Set((data || []).map((r: any) => `${r.prefect_id}:${r.date}`));
+}
+
 function rangesOverlap(a: SuspensionRange, b: SuspensionRange): boolean {
     return (
         a.startDate <= (b.endDate ?? "9999-12-31") &&
@@ -1325,6 +1345,7 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
 
     const batchMap = await loadBatchMap();
     const suspensionMap = await loadSuspensionMap();
+    const lateExcusals = await loadLateExcusals(dateFilter || undefined);
 
     // Fetch prefects so we only return house prefect attendance and can
     // resolve batch / gate-duty late cutoffs by prefect id.
@@ -1399,6 +1420,8 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
             const batch = batchForPrefect(prefect, batchMap);
             const suspended = isSuspendedOn(prefect.id, row.date, suspensionMap);
             const isMorning = classifySignInSlot(row.time) === "morning";
+            const rawLate = isMorningScanLate(row.time, hasGateAssignment, batch, suspended);
+            const lateExcused = rawLate && lateExcusals.has(`${prefect.id}:${row.date}`);
             return {
                 pin: row.pin,
                 name: row.name || user?.Name || null,
@@ -1408,12 +1431,8 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
                 verifyMethod: getVerificationMethod(row.verify_mode),
                 workCode: row.work_code || null,
                 deviceSN: row.device_sn,
-                late: isMorningScanLate(
-                    row.time,
-                    hasGateAssignment,
-                    batch,
-                    suspended
-                ),
+                late: rawLate && !lateExcused,
+                lateExcused,
                 suspended,
                 deadline: isMorning
                     ? morningLateThreshold(hasGateAssignment, batch, suspended)
@@ -1561,6 +1580,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
 
     const batchMap = await loadBatchMap();
     const suspensionMap = await loadSuspensionMap();
+    const lateExcusals = await loadLateExcusals(date);
 
     const { data: batchRows } = await supabase
         .from("batches")
@@ -1639,6 +1659,9 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         const hasGateAssignment = gateAssignmentByPrefect.has(prefect.id);
         const batch = batchForPrefect(prefect, batchMap);
         const suspended = isSuspendedOn(prefect.id, date, suspensionMap);
+        const rawLate = slot === "morning"
+            && isMorningScanLate(row.time, hasGateAssignment, batch, suspended);
+        const lateExcused = rawLate && lateExcusals.has(`${prefect.id}:${date}`);
         slots[slot].push({
             prefectId: prefect.id,
             pin: row.pin,
@@ -1648,9 +1671,8 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
             registered: !!prefect.registered,
             batchId: prefect.batch_id ?? null,
             time: row.time,
-            late: slot === "morning"
-                ? isMorningScanLate(row.time, hasGateAssignment, batch, suspended)
-                : false,
+            late: rawLate && !lateExcused,
+            lateExcused,
             suspended,
             deadline: slot === "morning"
                 ? morningLateThreshold(hasGateAssignment, batch, suspended)
@@ -3943,6 +3965,83 @@ app.put("/api/suspensions/:id", async (req: Request, res: Response) => {
     }
 
     res.json({ suspension: serializeSuspension(data) });
+});
+
+async function prefectIdForPin(pin: string): Promise<number | null> {
+    const { data } = await supabase
+        .from("prefects")
+        .select("id")
+        .eq("pin", pin)
+        .maybeSingle();
+    return data?.id ?? null;
+}
+
+/**
+ * POST /api/late-excusals
+ *
+ * Excuse a prefect's late morning sign-in on the spot for one day.
+ * Their scans that day are then reported with late = false.
+ * Body: { pin: string, date: "YYYY-MM-DD" }
+ */
+app.post("/api/late-excusals", async (req: Request, res: Response) => {
+    const pin = String(req.body?.pin || "").trim();
+    const date = String(req.body?.date || "").trim();
+
+    if (!pin || !DATE_YMD_RE.test(date)) {
+        res.status(400).json({ error: "pin and date (YYYY-MM-DD) are required" });
+        return;
+    }
+
+    const prefectId = await prefectIdForPin(pin);
+    if (!prefectId) {
+        res.status(404).json({ error: "Prefect not found" });
+        return;
+    }
+
+    const { error } = await supabase
+        .from("late_excusals")
+        .upsert({ prefect_id: prefectId, date }, { onConflict: "prefect_id,date" });
+
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+
+    res.status(201).json({ success: true, prefectId, date });
+});
+
+/**
+ * DELETE /api/late-excusals?pin=NNNN&date=YYYY-MM-DD
+ *
+ * Undo an on-the-spot late excusal.
+ */
+app.delete("/api/late-excusals", async (req: Request, res: Response) => {
+    const pin = String(req.query.pin || "").trim();
+    const date = String(req.query.date || "").trim();
+
+    if (!pin || !DATE_YMD_RE.test(date)) {
+        res.status(400).json({ error: "pin and date (YYYY-MM-DD) are required" });
+        return;
+    }
+
+    const prefectId = await prefectIdForPin(pin);
+    if (!prefectId) {
+        res.status(404).json({ error: "Prefect not found" });
+        return;
+    }
+
+    const { error } = await supabase
+        .from("late_excusals")
+        .delete()
+        .eq("prefect_id", prefectId)
+        .eq("date", date);
+
+    if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+    }
+
+    res.json({ success: true });
 });
 
 /**
