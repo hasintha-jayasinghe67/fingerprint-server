@@ -29,6 +29,9 @@
 --                       1:30 (third) sign-in sessions per prefect/date
 --   late_excusals       Late morning sign-ins excused on the spot
 --                       (one per prefect per date)
+--   leave_excuses       Multi-day leave (ES / EG / both) logged from
+--                       email excuses; auto-applied to gate attendance
+--   leave_excuse_prefects  Prefects covered by each leave_excuses row
 --   tie_duties          Tie-duty assignments (duty date, count,
 --                       source batches)
 --   tie_duty_members    Prefects randomly selected for each tie duty
@@ -272,6 +275,42 @@ CREATE TABLE IF NOT EXISTS late_excusals (
 CREATE INDEX IF NOT EXISTS idx_late_excusals_date ON late_excusals(date);
 
 -- -----------------------------------------------------------
+-- leave_excuses / leave_excuse_prefects
+-- -----------------------------------------------------------
+-- Logged leave from email excuses: type (es | eg | both), inclusive
+-- date range, optional reason, and the prefects covered. The server
+-- auto-applies these to gate_attendance for saved days in the range.
+
+CREATE TABLE IF NOT EXISTS leave_excuses (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    excuse_type  TEXT NOT NULL CONSTRAINT leave_excuses_type_check
+                 CHECK (excuse_type IN ('es', 'eg', 'both')),
+    start_date   TEXT NOT NULL,                     -- 'YYYY-MM-DD'
+    end_date     TEXT NOT NULL,                     -- 'YYYY-MM-DD'
+    reason       TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT leave_excuses_range_check
+        CHECK (end_date >= start_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_leave_excuses_dates
+    ON leave_excuses(start_date, end_date);
+
+CREATE TABLE IF NOT EXISTS leave_excuse_prefects (
+    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    leave_excuse_id  BIGINT NOT NULL REFERENCES leave_excuses(id) ON DELETE CASCADE,
+    prefect_id       BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    UNIQUE (leave_excuse_id, prefect_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_leave_excuse_prefects_excuse
+    ON leave_excuse_prefects(leave_excuse_id);
+
+CREATE INDEX IF NOT EXISTS idx_leave_excuse_prefects_prefect
+    ON leave_excuse_prefects(prefect_id);
+
+-- -----------------------------------------------------------
 -- tie_duties / tie_duty_members
 -- -----------------------------------------------------------
 -- One tie_duties row per "Assign" click on the Tie Duties page;
@@ -327,6 +366,8 @@ ALTER TABLE general_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE general_attendance_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE slot_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE late_excusals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE leave_excuses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE leave_excuse_prefects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duties ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duty_members ENABLE ROW LEVEL SECURITY;
 
@@ -361,6 +402,12 @@ CREATE POLICY "Allow all for service_role" ON slot_attendance
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON late_excusals
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON leave_excuses
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON leave_excuse_prefects
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON tie_duties

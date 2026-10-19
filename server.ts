@@ -1780,6 +1780,9 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         return { saved, entries };
     };
 
+    const leaveOverlay = await loadLeaveExcuseOverlay(date);
+    const leaveExcuseLists = formatLeaveExcuseLists(leaveOverlay);
+
     res.json({
         date,
         batches: (batchRows || []).map((b: any) => ({
@@ -1791,6 +1794,12 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         gateSaved,
         dayOfWeek,
         gateEntries,
+        leaveExcuses: {
+            es: leaveExcuseLists.es,
+            eg: leaveExcuseLists.eg,
+            esPrefectIds: leaveExcuseLists.esPrefectIds,
+            egPrefectIds: leaveExcuseLists.egPrefectIds,
+        },
         slots,
         slotAttendance: {
             second: buildSlotAttendance("second"),
@@ -1980,7 +1989,20 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
 
     console.log(`Gate attendance saved for ${date} (${upsertRows.length} prefects)`);
 
-    res.json({ success: true, saved: true, count: upsertRows.length });
+    // Auto-apply any leave excuses covering this date.
+    const leaveApply = await applyLeaveExcuseOverlayToDate(date);
+    if (!leaveApply.ok && !leaveApply.skipped) {
+        console.error(`leave excuse apply after gate save (${date}):`, leaveApply.error);
+    }
+
+    res.json({
+        success: true,
+        saved: true,
+        count: upsertRows.length,
+        leaveExcusesApplied: leaveApply.ok
+            ? { appliedEs: leaveApply.appliedEs, appliedEg: leaveApply.appliedEg }
+            : null,
+    });
 });
 
 /**
@@ -2223,6 +2245,335 @@ const MARKED_GATE_STATUSES = new Set([
     "ES",
 ]);
 
+const DATE_YYYY_MM_DD_RE = /^\d{4}-\d{2}-\d{2}$/;
+const LEAVE_EXCUSE_TYPES = new Set(["es", "eg", "both"]);
+
+type LeaveExcuseOverlay = {
+    esIds: Set<number>;
+    egIds: Set<number>;
+    esLabels: Map<number, string>;
+    egLabels: Map<number, string>;
+};
+
+function emptyLeaveExcuseOverlay(): LeaveExcuseOverlay {
+    return {
+        esIds: new Set(),
+        egIds: new Set(),
+        esLabels: new Map(),
+        egLabels: new Map(),
+    };
+}
+
+function leaveExcusePrefectLabel(prefect: {
+    name?: string | null;
+    code?: string | null;
+    pin?: string | null;
+}): string {
+    return String(prefect.code || prefect.name || prefect.pin || "").trim();
+}
+
+function minDateStr(a: string, b: string): string {
+    return a <= b ? a : b;
+}
+
+function maxDateStr(a: string, b: string): string {
+    return a >= b ? a : b;
+}
+
+/** Load ES/EG prefect overlays from leave_excuses covering a calendar date. */
+async function loadLeaveExcuseOverlay(date: string): Promise<LeaveExcuseOverlay> {
+    const overlay = emptyLeaveExcuseOverlay();
+
+    const { data, error } = await supabase
+        .from("leave_excuses")
+        .select(
+            `
+            id,
+            excuse_type,
+            leave_excuse_prefects (
+                prefect_id,
+                prefects ( id, name, code, pin )
+            )
+        `
+        )
+        .lte("start_date", date)
+        .gte("end_date", date);
+
+    if (error) {
+        console.error(
+            "leave_excuses query failed (is the migration applied?):",
+            error.message
+        );
+        return overlay;
+    }
+
+    for (const row of data || []) {
+        const type = String((row as any).excuse_type || "");
+        const members = (row as any).leave_excuse_prefects || [];
+        for (const member of members) {
+            const prefect = member.prefects || {};
+            const id = Number(member.prefect_id ?? prefect.id);
+            if (!Number.isInteger(id) || id <= 0) continue;
+            const label = leaveExcusePrefectLabel(prefect);
+            if (type === "es" || type === "both") {
+                overlay.esIds.add(id);
+                if (label) overlay.esLabels.set(id, label);
+            }
+            if (type === "eg" || type === "both") {
+                overlay.egIds.add(id);
+                if (label) overlay.egLabels.set(id, label);
+            }
+        }
+    }
+
+    return overlay;
+}
+
+function formatLeaveExcuseLists(overlay: LeaveExcuseOverlay): {
+    es: string;
+    eg: string;
+    esPrefectIds: number[];
+    egPrefectIds: number[];
+} {
+    const esLines = [...overlay.esIds]
+        .map((id) => overlay.esLabels.get(id) || String(id))
+        .filter(Boolean)
+        .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    const egLines = [...overlay.egIds]
+        .map((id) => overlay.egLabels.get(id) || String(id))
+        .filter(Boolean)
+        .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    return {
+        es: esLines.join("\n"),
+        eg: egLines.join("\n"),
+        esPrefectIds: [...overlay.esIds],
+        egPrefectIds: [...overlay.egIds],
+    };
+}
+
+/**
+ * Apply leave-excuse overlay to a saved gate day (set only; no traitor fill).
+ * Prefects in eg/both → EG; es-only → ES.
+ */
+async function applyLeaveExcuseOverlayToDate(date: string): Promise<{
+    ok: true;
+    appliedEs: number;
+    appliedEg: number;
+} | { ok: false; error: string; skipped?: boolean }> {
+    const { data: savedRows, error: savedErr } = await supabase
+        .from("gate_attendance")
+        .select("id")
+        .eq("date", date)
+        .eq("saved", true)
+        .limit(1);
+
+    if (savedErr) return { ok: false, error: savedErr.message };
+    if (!savedRows || savedRows.length === 0) {
+        return { ok: false, error: "Gate attendance not saved for this date.", skipped: true };
+    }
+
+    const overlay = await loadLeaveExcuseOverlay(date);
+    if (overlay.esIds.size === 0 && overlay.egIds.size === 0) {
+        return { ok: true, appliedEs: 0, appliedEg: 0 };
+    }
+
+    const { data: gateRows, error: gateErr } = await supabase
+        .from("gate_attendance")
+        .select("prefect_id, status")
+        .eq("date", date);
+
+    if (gateErr) return { ok: false, error: gateErr.message };
+
+    const statusByPrefect = new Map<number, string>();
+    for (const row of gateRows || []) {
+        statusByPrefect.set(Number((row as any).prefect_id), String((row as any).status));
+    }
+
+    const now = new Date().toISOString();
+    const upsertRows: {
+        date: string;
+        prefect_id: number;
+        status: string;
+        saved: boolean;
+        updated_at: string;
+    }[] = [];
+    let appliedEs = 0;
+    let appliedEg = 0;
+
+    const targetIds = new Set<number>([...overlay.esIds, ...overlay.egIds]);
+    for (const id of targetIds) {
+        const current = statusByPrefect.get(id) || "To be marked";
+        let next = current;
+        if (overlay.egIds.has(id)) {
+            if (canApplyExcuseStatus(current, "EG") || current === "ES") {
+                next = "EG";
+            }
+        } else if (overlay.esIds.has(id)) {
+            if (canApplyExcuseStatus(current, "ES")) {
+                next = "ES";
+            }
+        }
+        if (next === current) continue;
+        if (next === "EG") appliedEg++;
+        else if (next === "ES") appliedEs++;
+        upsertRows.push({
+            date,
+            prefect_id: id,
+            status: next,
+            saved: true,
+            updated_at: now,
+        });
+    }
+
+    if (upsertRows.length === 0) {
+        return { ok: true, appliedEs: 0, appliedEg: 0 };
+    }
+
+    const { error: upsertErr } = await supabase
+        .from("gate_attendance")
+        .upsert(upsertRows, { onConflict: "date,prefect_id" });
+
+    if (upsertErr) return { ok: false, error: upsertErr.message };
+
+    return { ok: true, appliedEs, appliedEg };
+}
+
+/**
+ * Clear ES/EG for prefects no longer covered by any leave excuse on this date.
+ */
+async function clearUncoveredLeaveStatuses(
+    date: string,
+    candidateIds: number[]
+): Promise<{ ok: true; cleared: number } | { ok: false; error: string }> {
+    if (candidateIds.length === 0) return { ok: true, cleared: 0 };
+
+    const { data: savedRows, error: savedErr } = await supabase
+        .from("gate_attendance")
+        .select("id")
+        .eq("date", date)
+        .eq("saved", true)
+        .limit(1);
+
+    if (savedErr) return { ok: false, error: savedErr.message };
+    if (!savedRows || savedRows.length === 0) return { ok: true, cleared: 0 };
+
+    const overlay = await loadLeaveExcuseOverlay(date);
+    const ids = [...new Set(candidateIds)].filter(
+        (id) => !overlay.esIds.has(id) && !overlay.egIds.has(id)
+    );
+    if (ids.length === 0) return { ok: true, cleared: 0 };
+
+    const { data: gateRows, error: gateErr } = await supabase
+        .from("gate_attendance")
+        .select("prefect_id, status")
+        .eq("date", date)
+        .in("prefect_id", ids);
+
+    if (gateErr) return { ok: false, error: gateErr.message };
+
+    const now = new Date().toISOString();
+    const upsertRows = (gateRows || [])
+        .filter((row: any) => {
+            const status = String(row.status || "");
+            return status === "ES" || status === "EG";
+        })
+        .map((row: any) => ({
+            date,
+            prefect_id: Number(row.prefect_id),
+            status: "To be marked",
+            saved: true,
+            updated_at: now,
+        }));
+
+    if (upsertRows.length === 0) return { ok: true, cleared: 0 };
+
+    const { error: upsertErr } = await supabase
+        .from("gate_attendance")
+        .upsert(upsertRows, { onConflict: "date,prefect_id" });
+
+    if (upsertErr) return { ok: false, error: upsertErr.message };
+    return { ok: true, cleared: upsertRows.length };
+}
+
+/** Apply leave overlays on every saved gate day in [start, end]. */
+async function syncLeaveExcusesForDateRange(
+    start: string,
+    end: string,
+    options?: { clearPrefectIds?: number[] }
+): Promise<void> {
+    const { data: savedRows, error } = await supabase
+        .from("gate_attendance")
+        .select("date")
+        .eq("saved", true)
+        .gte("date", start)
+        .lte("date", end);
+
+    if (error) {
+        console.error("syncLeaveExcusesForDateRange:", error.message);
+        return;
+    }
+
+    const dates = [...new Set((savedRows || []).map((r: any) => String(r.date)))].sort();
+    for (const date of dates) {
+        const applied = await applyLeaveExcuseOverlayToDate(date);
+        if (!applied.ok && !applied.skipped) {
+            console.error(`applyLeaveExcuseOverlayToDate(${date}):`, applied.error);
+        }
+        if (options?.clearPrefectIds?.length) {
+            const cleared = await clearUncoveredLeaveStatuses(date, options.clearPrefectIds);
+            if (!cleared.ok) {
+                console.error(`clearUncoveredLeaveStatuses(${date}):`, cleared.error);
+            }
+        }
+    }
+}
+
+function mapLeaveExcuseRow(row: any) {
+    const members = row.leave_excuse_prefects || [];
+    const prefects = members
+        .map((m: any) => {
+            const p = m.prefects || {};
+            const id = Number(m.prefect_id ?? p.id);
+            if (!Number.isInteger(id) || id <= 0) return null;
+            return {
+                id,
+                name: String(p.name || ""),
+                class: p.class == null ? null : String(p.class),
+                code: p.code == null ? null : String(p.code),
+                pin: p.pin == null ? null : String(p.pin),
+            };
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) =>
+            a.name.localeCompare(b.name, undefined, { sensitivity: "base" })
+        );
+
+    return {
+        id: Number(row.id),
+        excuseType: String(row.excuse_type),
+        startDate: String(row.start_date),
+        endDate: String(row.end_date),
+        reason: row.reason == null ? null : String(row.reason),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        prefects,
+    };
+}
+
+const LEAVE_EXCUSE_SELECT = `
+    id,
+    excuse_type,
+    start_date,
+    end_date,
+    reason,
+    created_at,
+    updated_at,
+    leave_excuse_prefects (
+        prefect_id,
+        prefects ( id, name, class, code, pin )
+    )
+`;
+
 /**
  * POST /api/gate-attendance/:date/excuses
  *
@@ -2439,6 +2790,375 @@ app.post("/api/gate-attendance/:date/excuses", async (req: Request, res: Respons
         traitorFill: unmatched.length === 0,
         count: upsertRows.length,
     });
+});
+
+// -----------------------------------------------------------
+// Leave excuses (multi-day ES / EG / both)
+// -----------------------------------------------------------
+
+/**
+ * GET /api/leave-excuses
+ *
+ * Optional query: ?date=YYYY-MM-DD (active on that day)
+ * or ?from=&to= (overlap range).
+ */
+app.get("/api/leave-excuses", async (req: Request, res: Response) => {
+    const date = String(req.query.date || "").trim();
+    const from = String(req.query.from || "").trim();
+    const to = String(req.query.to || "").trim();
+
+    if (date && !DATE_YYYY_MM_DD_RE.test(date)) {
+        res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
+        return;
+    }
+    if ((from && !DATE_YYYY_MM_DD_RE.test(from)) || (to && !DATE_YYYY_MM_DD_RE.test(to))) {
+        res.status(400).json({ error: "Invalid from/to format. Use YYYY-MM-DD." });
+        return;
+    }
+
+    let query = supabase
+        .from("leave_excuses")
+        .select(LEAVE_EXCUSE_SELECT)
+        .order("start_date", { ascending: false })
+        .order("id", { ascending: false });
+
+    if (date) {
+        query = query.lte("start_date", date).gte("end_date", date);
+    } else if (from && to) {
+        // Overlap: start_date <= to AND end_date >= from
+        query = query.lte("start_date", to).gte("end_date", from);
+    }
+
+    const { data, error } = await query;
+
+    if (error) {
+        res.status(500).json({
+            error:
+                error.message.includes("leave_excuses") || error.code === "42P01"
+                    ? "leave_excuses table missing — run migrations/leave-excuses.sql"
+                    : error.message,
+        });
+        return;
+    }
+
+    const excuses = (data || []).map(mapLeaveExcuseRow);
+    res.json({ count: excuses.length, excuses });
+});
+
+/**
+ * POST /api/leave-excuses
+ *
+ * Body: { excuseType: 'es'|'eg'|'both', startDate, endDate, reason?, prefectIds: number[] }
+ */
+app.post("/api/leave-excuses", async (req: Request, res: Response) => {
+    const excuseType = String(req.body?.excuseType || "").trim().toLowerCase();
+    const startDate = String(req.body?.startDate || "").trim();
+    const endDate = String(req.body?.endDate || "").trim();
+    const reasonRaw = req.body?.reason;
+    const reason =
+        reasonRaw == null || String(reasonRaw).trim() === ""
+            ? null
+            : String(reasonRaw).trim();
+    const prefectIdsRaw: any[] = Array.isArray(req.body?.prefectIds)
+        ? req.body.prefectIds
+        : [];
+    const prefectIds = [
+        ...new Set(
+            prefectIdsRaw
+                .map((id) => Number(id))
+                .filter((id) => Number.isInteger(id) && id > 0)
+        ),
+    ];
+
+    if (!LEAVE_EXCUSE_TYPES.has(excuseType)) {
+        res.status(400).json({ error: "excuseType must be es, eg, or both." });
+        return;
+    }
+    if (!DATE_YYYY_MM_DD_RE.test(startDate) || !DATE_YYYY_MM_DD_RE.test(endDate)) {
+        res.status(400).json({ error: "startDate and endDate must be YYYY-MM-DD." });
+        return;
+    }
+    if (endDate < startDate) {
+        res.status(400).json({ error: "endDate must be on or after startDate." });
+        return;
+    }
+    if (prefectIds.length === 0) {
+        res.status(400).json({ error: "Select at least one prefect." });
+        return;
+    }
+
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id")
+        .in("id", prefectIds);
+
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    if (!prefectRows || prefectRows.length !== prefectIds.length) {
+        res.status(400).json({ error: "One or more prefect ids do not exist." });
+        return;
+    }
+
+    const now = new Date().toISOString();
+    const { data: created, error: createErr } = await supabase
+        .from("leave_excuses")
+        .insert({
+            excuse_type: excuseType,
+            start_date: startDate,
+            end_date: endDate,
+            reason,
+            updated_at: now,
+        })
+        .select("id")
+        .single();
+
+    if (createErr || !created) {
+        res.status(500).json({
+            error:
+                createErr?.message?.includes("leave_excuses") || createErr?.code === "42P01"
+                    ? "leave_excuses table missing — run migrations/leave-excuses.sql"
+                    : createErr?.message || "Failed to create leave excuse",
+        });
+        return;
+    }
+
+    const leaveExcuseId = Number(created.id);
+    const memberRows = prefectIds.map((prefectId) => ({
+        leave_excuse_id: leaveExcuseId,
+        prefect_id: prefectId,
+    }));
+
+    const { error: memberErr } = await supabase
+        .from("leave_excuse_prefects")
+        .insert(memberRows);
+
+    if (memberErr) {
+        await supabase.from("leave_excuses").delete().eq("id", leaveExcuseId);
+        res.status(500).json({ error: memberErr.message });
+        return;
+    }
+
+    await syncLeaveExcusesForDateRange(startDate, endDate);
+
+    const { data: full, error: fullErr } = await supabase
+        .from("leave_excuses")
+        .select(LEAVE_EXCUSE_SELECT)
+        .eq("id", leaveExcuseId)
+        .single();
+
+    if (fullErr || !full) {
+        res.status(201).json({
+            success: true,
+            id: leaveExcuseId,
+            excuse: null,
+        });
+        return;
+    }
+
+    res.status(201).json({ success: true, excuse: mapLeaveExcuseRow(full) });
+});
+
+/**
+ * PUT /api/leave-excuses/:id
+ */
+app.put("/api/leave-excuses/:id", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid id." });
+        return;
+    }
+
+    const { data: existing, error: existingErr } = await supabase
+        .from("leave_excuses")
+        .select(
+            `
+            id, start_date, end_date,
+            leave_excuse_prefects ( prefect_id )
+        `
+        )
+        .eq("id", id)
+        .maybeSingle();
+
+    if (existingErr) {
+        res.status(500).json({ error: existingErr.message });
+        return;
+    }
+    if (!existing) {
+        res.status(404).json({ error: "Leave excuse not found." });
+        return;
+    }
+
+    const oldStart = String((existing as any).start_date);
+    const oldEnd = String((existing as any).end_date);
+    const oldPrefectIds = ((existing as any).leave_excuse_prefects || []).map(
+        (m: any) => Number(m.prefect_id)
+    );
+
+    const excuseType = String(req.body?.excuseType || "").trim().toLowerCase();
+    const startDate = String(req.body?.startDate || "").trim();
+    const endDate = String(req.body?.endDate || "").trim();
+    const reasonRaw = req.body?.reason;
+    const reason =
+        reasonRaw == null || String(reasonRaw).trim() === ""
+            ? null
+            : String(reasonRaw).trim();
+    const prefectIdsRaw: any[] = Array.isArray(req.body?.prefectIds)
+        ? req.body.prefectIds
+        : [];
+    const prefectIds = [
+        ...new Set(
+            prefectIdsRaw
+                .map((pid) => Number(pid))
+                .filter((pid) => Number.isInteger(pid) && pid > 0)
+        ),
+    ];
+
+    if (!LEAVE_EXCUSE_TYPES.has(excuseType)) {
+        res.status(400).json({ error: "excuseType must be es, eg, or both." });
+        return;
+    }
+    if (!DATE_YYYY_MM_DD_RE.test(startDate) || !DATE_YYYY_MM_DD_RE.test(endDate)) {
+        res.status(400).json({ error: "startDate and endDate must be YYYY-MM-DD." });
+        return;
+    }
+    if (endDate < startDate) {
+        res.status(400).json({ error: "endDate must be on or after startDate." });
+        return;
+    }
+    if (prefectIds.length === 0) {
+        res.status(400).json({ error: "Select at least one prefect." });
+        return;
+    }
+
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id")
+        .in("id", prefectIds);
+
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+    if (!prefectRows || prefectRows.length !== prefectIds.length) {
+        res.status(400).json({ error: "One or more prefect ids do not exist." });
+        return;
+    }
+
+    const now = new Date().toISOString();
+    const { error: updateErr } = await supabase
+        .from("leave_excuses")
+        .update({
+            excuse_type: excuseType,
+            start_date: startDate,
+            end_date: endDate,
+            reason,
+            updated_at: now,
+        })
+        .eq("id", id);
+
+    if (updateErr) {
+        res.status(500).json({ error: updateErr.message });
+        return;
+    }
+
+    const { error: delMembersErr } = await supabase
+        .from("leave_excuse_prefects")
+        .delete()
+        .eq("leave_excuse_id", id);
+
+    if (delMembersErr) {
+        res.status(500).json({ error: delMembersErr.message });
+        return;
+    }
+
+    const { error: insMembersErr } = await supabase
+        .from("leave_excuse_prefects")
+        .insert(
+            prefectIds.map((prefectId) => ({
+                leave_excuse_id: id,
+                prefect_id: prefectId,
+            }))
+        );
+
+    if (insMembersErr) {
+        res.status(500).json({ error: insMembersErr.message });
+        return;
+    }
+
+    const rangeStart = minDateStr(oldStart, startDate);
+    const rangeEnd = maxDateStr(oldEnd, endDate);
+    const clearPrefectIds = [
+        ...new Set([...oldPrefectIds, ...prefectIds].filter((pid) => Number.isInteger(pid))),
+    ];
+    await syncLeaveExcusesForDateRange(rangeStart, rangeEnd, { clearPrefectIds });
+
+    const { data: full, error: fullErr } = await supabase
+        .from("leave_excuses")
+        .select(LEAVE_EXCUSE_SELECT)
+        .eq("id", id)
+        .single();
+
+    if (fullErr || !full) {
+        res.json({ success: true, id });
+        return;
+    }
+
+    res.json({ success: true, excuse: mapLeaveExcuseRow(full) });
+});
+
+/**
+ * DELETE /api/leave-excuses/:id
+ */
+app.delete("/api/leave-excuses/:id", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid id." });
+        return;
+    }
+
+    const { data: existing, error: existingErr } = await supabase
+        .from("leave_excuses")
+        .select(
+            `
+            id, start_date, end_date,
+            leave_excuse_prefects ( prefect_id )
+        `
+        )
+        .eq("id", id)
+        .maybeSingle();
+
+    if (existingErr) {
+        res.status(500).json({ error: existingErr.message });
+        return;
+    }
+    if (!existing) {
+        res.status(404).json({ error: "Leave excuse not found." });
+        return;
+    }
+
+    const startDate = String((existing as any).start_date);
+    const endDate = String((existing as any).end_date);
+    const prefectIds = ((existing as any).leave_excuse_prefects || []).map((m: any) =>
+        Number(m.prefect_id)
+    );
+
+    const { error: deleteErr } = await supabase
+        .from("leave_excuses")
+        .delete()
+        .eq("id", id);
+
+    if (deleteErr) {
+        res.status(500).json({ error: deleteErr.message });
+        return;
+    }
+
+    await syncLeaveExcusesForDateRange(startDate, endDate, {
+        clearPrefectIds: prefectIds,
+    });
+
+    res.json({ success: true });
 });
 
 function parseGeneralAttendanceBody(body: any): {
