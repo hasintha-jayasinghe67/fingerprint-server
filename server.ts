@@ -3990,6 +3990,22 @@ function tieDutyCandidate(p: any, batchNameById: Map<number, string>, wasSuspend
     };
 }
 
+/** Resolve pasted names/codes/PINs to prefect ids (unmatched tokens ignored). */
+function resolveExemptPrefectIdsFromText(
+    text: string,
+    prefects: ExcusePrefect[]
+): number[] {
+    const tokens = parseExcuseTokens(text);
+    if (tokens.length === 0) return [];
+    const indexes = buildExcuseIndexes(prefects);
+    const ids = new Set<number>();
+    for (const token of tokens) {
+        const id = resolveExcuseToken(token, indexes);
+        if (id != null) ids.add(id);
+    }
+    return [...ids];
+}
+
 /**
  * POST /api/tie-duties/draw
  *
@@ -3997,8 +4013,11 @@ function tieDutyCandidate(p: any, batchNameById: Map<number, string>, wasSuspend
  * confirms. Everyone suspended on the duty date is included automatically;
  * the remaining places are drawn at random (equal chance) from the
  * selected batches.
- * Body: { dutyDate, count, batchIds, excludePrefectIds?: number[] }
- * excludePrefectIds lets "Reassign" skip everyone randomly drawn earlier.
+ * Body: {
+ *   dutyDate, count, batchIds,
+ *   excludePrefectIds?: number[],  // Reassign: prior random picks
+ *   exemptText?: string            // names/codes/PINs excluded from random pool
+ * }
  */
 app.post("/api/tie-duties/draw", async (req: Request, res: Response) => {
     const loaded = await loadTieDutyPool(req.body);
@@ -4008,16 +4027,50 @@ app.post("/api/tie-duties/draw", async (req: Request, res: Response) => {
     }
 
     const { batchNameById, suspended, pool, randomCount } = loaded;
-    const exclude = new Set(parsePrefectIds(req.body?.excludePrefectIds) || []);
+
+    const { data: prefectRows, error: prefectErr } = await supabase
+        .from("prefects")
+        .select("id, name, code, pin");
+
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
+        return;
+    }
+
+    const excusePrefects: ExcusePrefect[] = (prefectRows || []).map((p: any) => ({
+        id: Number(p.id),
+        name: String(p.name || ""),
+        code: p.code == null ? null : String(p.code),
+        pin: String(p.pin || ""),
+    }));
+
+    const fromText = resolveExemptPrefectIdsFromText(
+        String(req.body?.exemptText ?? ""),
+        excusePrefects
+    );
+    const exclude = new Set([
+        ...(parsePrefectIds(req.body?.excludePrefectIds) || []),
+        ...fromText,
+    ]);
     const candidates = pool.filter((p: any) => !exclude.has(p.id));
 
     if (randomCount > candidates.length) {
         const n = candidates.length;
-        res.status(400).json({
-            error: exclude.size > 0
-                ? `Only ${n} house prefect${n === 1 ? " hasn't" : "s haven't"} been drawn already — not enough to reassign ${randomCount}`
-                : `Only ${n} non-suspended house prefect${n === 1 ? " is" : "s are"} in the selected batches, but ${randomCount} ${randomCount === 1 ? "is" : "are"} needed alongside the ${suspended.length} suspended`,
-        });
+        const exemptedFromPool = pool.filter((p: any) => fromText.includes(p.id)).length;
+        let error: string;
+        if (exemptedFromPool > 0 && (parsePrefectIds(req.body?.excludePrefectIds) || []).length === 0) {
+            error =
+                `Only ${n} eligible house prefect${n === 1 ? " remains" : "s remain"} after exemptions` +
+                ` (${exemptedFromPool} exempted), but ${randomCount} ${randomCount === 1 ? "is" : "are"} needed` +
+                ` alongside the ${suspended.length} suspended`;
+        } else if (exclude.size > 0) {
+            error =
+                `Only ${n} house prefect${n === 1 ? " hasn't" : "s haven't"} been drawn already — not enough to reassign ${randomCount}`;
+        } else {
+            error =
+                `Only ${n} non-suspended house prefect${n === 1 ? " is" : "s are"} in the selected batches, but ${randomCount} ${randomCount === 1 ? "is" : "are"} needed alongside the ${suspended.length} suspended`;
+        }
+        res.status(400).json({ error });
         return;
     }
 
@@ -4036,6 +4089,7 @@ app.post("/api/tie-duties/draw", async (req: Request, res: Response) => {
         ].sort((a, b) => a.name.localeCompare(b.name)),
         randomCount,
         remaining: candidates.length - randomCount,
+        exemptedCount: fromText.length,
     });
 });
 
