@@ -35,6 +35,8 @@
 --   tie_duties          Tie-duty assignments (duty date, count,
 --                       source batches)
 --   tie_duty_members    Prefects randomly selected for each tie duty
+--   special_events      Named fingerprint sign-in windows; scans in
+--                       the window count for the event, not daily attendance
 
 -- -----------------------------------------------------------
 -- prefects
@@ -350,6 +352,26 @@ CREATE INDEX IF NOT EXISTS idx_tie_duty_members_duty
     ON tie_duty_members(tie_duty_id);
 
 -- -----------------------------------------------------------
+-- special_events
+-- -----------------------------------------------------------
+-- Fingerprint sign-in windows. Punches whose timestamp falls in
+-- [start_at, end_at] (Sri Lanka wall clock, inclusive) are present
+-- for that event and are omitted from daily attendance reads.
+
+CREATE TABLE IF NOT EXISTS special_events (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        TEXT NOT NULL,
+    start_at    TEXT NOT NULL,  -- 'YYYY-MM-DD HH:MM:SS' (Sri Lanka)
+    end_at      TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT special_events_window_check CHECK (end_at > start_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_special_events_window
+    ON special_events (start_at, end_at);
+
+-- -----------------------------------------------------------
 -- (Optional) Row-level security policies
 -- -----------------------------------------------------------
 -- The service_role key bypasses RLS, so these are only needed
@@ -370,6 +392,7 @@ ALTER TABLE leave_excuses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE leave_excuse_prefects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duties ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duty_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE special_events ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "Allow all for service_role" ON prefects
     FOR ALL USING (auth.role() = 'service_role');
@@ -414,4 +437,7 @@ CREATE POLICY "Allow all for service_role" ON tie_duties
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON tie_duty_members
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON special_events
     FOR ALL USING (auth.role() = 'service_role');

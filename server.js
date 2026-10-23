@@ -712,8 +712,15 @@ app.get("/api/attendance", async (req, res) => {
     res.status(500).json({ error: err.message || String(err) });
     return;
   }
+  let eventWindows = [];
+  try {
+    eventWindows = await loadSpecialEventWindows();
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
   const prefectRecords = records.filter(
-    (row) => prefectByPin.has(row.pin)
+    (row) => prefectByPin.has(row.pin) && !isSpecialEventPunch(row.timestamp, eventWindows)
   );
   res.json({
     count: prefectRecords.length,
@@ -754,10 +761,17 @@ app.get("/api/attendance/dates", async (_req, res) => {
   }
   const pinSet = new Set((prefectRows || []).map((r) => r.pin));
   const idToPin = new Map((prefectRows || []).map((r) => [r.id, r.pin]));
+  let eventWindows = [];
+  try {
+    eventWindows = await loadSpecialEventWindows();
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
   let allRecords;
   try {
     allRecords = await fetchAllRows(
-      (from, to) => supabase.from("attendance_records").select("date, pin").range(from, to)
+      (from, to) => supabase.from("attendance_records").select("date, pin, timestamp").range(from, to)
     );
   } catch (err) {
     res.status(500).json({ error: err.message || String(err) });
@@ -766,6 +780,7 @@ app.get("/api/attendance/dates", async (_req, res) => {
   const dateMap = /* @__PURE__ */ new Map();
   for (const row of allRecords) {
     if (!pinSet.has(row.pin)) continue;
+    if (isSpecialEventPunch(row.timestamp, eventWindows)) continue;
     let bucket = dateMap.get(row.date);
     if (!bucket) {
       bucket = { pins: /* @__PURE__ */ new Set(), raw: 0 };
@@ -861,9 +876,17 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     second: /* @__PURE__ */ new Set(),
     third: /* @__PURE__ */ new Set()
   };
+  let eventWindows = [];
+  try {
+    eventWindows = await loadSpecialEventWindows();
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
   for (const row of rows) {
     const prefect = prefectByPin.get(row.pin);
     if (!prefect) continue;
+    if (isSpecialEventPunch(row.timestamp, eventWindows)) continue;
     const slot = classifySignInSlot(row.time);
     if (seen[slot].has(row.pin)) continue;
     seen[slot].add(row.pin);
@@ -1567,14 +1590,22 @@ app.post("/api/gate-attendance/:date/excuses", async (req, res) => {
     let scanRows;
     try {
       scanRows = await fetchAllRows(
-        (from, to) => supabase.from("attendance_records").select("pin, time").eq("date", date).range(from, to)
+        (from, to) => supabase.from("attendance_records").select("pin, time, timestamp").eq("date", date).range(from, to)
       );
+    } catch (err) {
+      res.status(500).json({ error: err.message || String(err) });
+      return;
+    }
+    let eventWindows = [];
+    try {
+      eventWindows = await loadSpecialEventWindows();
     } catch (err) {
       res.status(500).json({ error: err.message || String(err) });
       return;
     }
     const morningPins = /* @__PURE__ */ new Set();
     for (const row of scanRows) {
+      if (isSpecialEventPunch(row.timestamp, eventWindows)) continue;
       if (classifySignInSlot(row.time) === "morning") {
         morningPins.add(String(row.pin));
       }
@@ -2056,6 +2087,255 @@ app.put("/api/general-attendance/:id", async (req, res) => {
     date: parsed.date,
     count: parsed.entries.length
   });
+});
+const EVENT_TS = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+function normalizeEventTimestamp(raw) {
+  const s = String(raw || "").trim().replace("T", " ");
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(s)) return `${s}:00`;
+  if (EVENT_TS.test(s)) return s;
+  return null;
+}
+function parseSpecialEventBody(body) {
+  const name = String(body?.name || "").trim();
+  if (!name) return { ok: false, error: "name is required" };
+  if (name.length > 200) return { ok: false, error: "name must be 200 characters or fewer" };
+  const startAt = normalizeEventTimestamp(body?.startAt ?? body?.start_at);
+  const endAt = normalizeEventTimestamp(body?.endAt ?? body?.end_at);
+  if (!startAt || !endAt) {
+    return {
+      ok: false,
+      error: "startAt and endAt must be YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS"
+    };
+  }
+  if (endAt <= startAt) {
+    return { ok: false, error: "endAt must be after startAt" };
+  }
+  return { ok: true, name, startAt, endAt };
+}
+function eventStatus(startAt, endAt, now) {
+  if (now < startAt) return "upcoming";
+  if (now > endAt) return "ended";
+  return "open";
+}
+function mapSpecialEventRow(row, now) {
+  return {
+    id: row.id,
+    name: row.name,
+    startAt: row.start_at,
+    endAt: row.end_at,
+    status: eventStatus(row.start_at, row.end_at, now),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+async function punchesInWindow(startAt, endAt) {
+  return fetchAllRows(
+    (from, to) => supabase.from("attendance_records").select("pin, name, timestamp, time").gte("timestamp", startAt).lte("timestamp", endAt).order("timestamp", { ascending: true }).range(from, to)
+  );
+}
+function earliestPunchByPin(rows) {
+  const first = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const pin = String(row.pin);
+    if (!first.has(pin)) first.set(pin, row);
+  }
+  return first;
+}
+app.get("/api/special-events", async (_req, res) => {
+  const { data: events, error } = await supabase.from("special_events").select("id, name, start_at, end_at, created_at, updated_at").order("start_at", { ascending: false }).order("id", { ascending: false });
+  if (error) {
+    if (isMissingRelation(error.message)) {
+      res.json({ events: [] });
+      return;
+    }
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  const list = events || [];
+  if (list.length === 0) {
+    res.json({ events: [] });
+    return;
+  }
+  const minStart = list.reduce(
+    (min, row) => row.start_at < min ? row.start_at : min,
+    list[0].start_at
+  );
+  const maxEnd = list.reduce(
+    (max, row) => row.end_at > max ? row.end_at : max,
+    list[0].end_at
+  );
+  let punches = [];
+  try {
+    punches = await punchesInWindow(minStart, maxEnd);
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
+  const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("pin");
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
+    return;
+  }
+  const prefectPins = new Set((prefectRows || []).map((p) => String(p.pin)));
+  const now = getSriLankanTimeString();
+  res.json({
+    events: list.map((row) => {
+      const pins = /* @__PURE__ */ new Set();
+      for (const punch of punches) {
+        if (!prefectPins.has(String(punch.pin))) continue;
+        if (punch.timestamp < row.start_at || punch.timestamp > row.end_at) continue;
+        pins.add(String(punch.pin));
+      }
+      return {
+        ...mapSpecialEventRow(row, now),
+        presentCount: pins.size
+      };
+    })
+  });
+});
+app.get("/api/special-events/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { data: event, error } = await supabase.from("special_events").select("*").eq("id", id).maybeSingle();
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  if (!event) {
+    res.status(404).json({ error: "Event not found" });
+    return;
+  }
+  const { data: prefects, error: prefectErr } = await supabase.from("prefects").select("id, pin, name, class, code, batch_id").order("name", { ascending: true });
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
+    return;
+  }
+  let punches = [];
+  try {
+    punches = await punchesInWindow(event.start_at, event.end_at);
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
+  const firstPunch = earliestPunchByPin(punches);
+  const present = [];
+  const absent = [];
+  for (const p of prefects || []) {
+    const punch = firstPunch.get(String(p.pin));
+    const row = {
+      prefectId: p.id,
+      pin: p.pin,
+      name: p.name,
+      class: p.class || null,
+      code: p.code || null,
+      batchId: p.batch_id ?? null
+    };
+    if (punch) {
+      present.push({
+        ...row,
+        timestamp: punch.timestamp,
+        time: punch.time
+      });
+    } else {
+      absent.push(row);
+    }
+  }
+  present.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+  res.json({
+    ...mapSpecialEventRow(event, getSriLankanTimeString()),
+    presentCount: present.length,
+    present,
+    absent
+  });
+});
+app.post("/api/special-events", async (req, res) => {
+  const parsed = parseSpecialEventBody(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const { data: event, error } = await supabase.from("special_events").insert({
+    name: parsed.name,
+    start_at: parsed.startAt,
+    end_at: parsed.endAt,
+    updated_at: now
+  }).select().single();
+  if (error || !event) {
+    res.status(500).json({
+      error: isMissingRelation(error?.message || "") ? "Special events table is missing. Run migrations/special-events.sql in the Supabase SQL editor." : error?.message || "Failed to create event"
+    });
+    return;
+  }
+  console.log(`Special event created: ${event.id} (${parsed.startAt} \u2013 ${parsed.endAt})`);
+  res.status(201).json({
+    success: true,
+    ...mapSpecialEventRow(event, getSriLankanTimeString()),
+    presentCount: 0
+  });
+});
+app.put("/api/special-events/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const parsed = parseSpecialEventBody(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const { data: existing, error: fetchErr } = await supabase.from("special_events").select("id").eq("id", id).maybeSingle();
+  if (fetchErr) {
+    res.status(500).json({ error: fetchErr.message });
+    return;
+  }
+  if (!existing) {
+    res.status(404).json({ error: "Event not found" });
+    return;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const { data: event, error } = await supabase.from("special_events").update({
+    name: parsed.name,
+    start_at: parsed.startAt,
+    end_at: parsed.endAt,
+    updated_at: now
+  }).eq("id", id).select().single();
+  if (error || !event) {
+    res.status(500).json({ error: error?.message || "Failed to update event" });
+    return;
+  }
+  console.log(`Special event updated: ${id}`);
+  res.json({
+    success: true,
+    ...mapSpecialEventRow(event, getSriLankanTimeString())
+  });
+});
+app.delete("/api/special-events/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { data: existing, error: fetchErr } = await supabase.from("special_events").select("id").eq("id", id).maybeSingle();
+  if (fetchErr) {
+    res.status(500).json({ error: fetchErr.message });
+    return;
+  }
+  if (!existing) {
+    res.status(404).json({ error: "Event not found" });
+    return;
+  }
+  const { error } = await supabase.from("special_events").delete().eq("id", id);
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+  console.log(`Special event deleted: ${id}`);
+  res.json({ success: true, id });
 });
 app.get("/api/gate-sheet", async (_req, res) => {
   const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("*").order("name", { ascending: true });
@@ -2938,6 +3218,28 @@ async function setAttlogStamp(sn, stamp) {
   if (error) {
     console.error("Failed to persist ATTLOG stamp:", error.message);
   }
+}
+function isMissingRelation(message) {
+  return /schema cache|does not exist|Could not find the table/i.test(message);
+}
+async function loadSpecialEventWindows() {
+  const { data, error } = await supabase.from("special_events").select("id, name, start_at, end_at");
+  if (error) {
+    if (isMissingRelation(error.message)) return [];
+    throw new Error(error.message);
+  }
+  return (data || []).map((row) => ({
+    id: row.id,
+    name: row.name,
+    startAt: row.start_at,
+    endAt: row.end_at
+  }));
+}
+function isSpecialEventPunch(timestamp, windows) {
+  if (!timestamp || windows.length === 0) return false;
+  return windows.some(
+    (window) => timestamp >= window.startAt && timestamp <= window.endAt
+  );
 }
 async function fetchAllRows(runPage) {
   const all = [];
