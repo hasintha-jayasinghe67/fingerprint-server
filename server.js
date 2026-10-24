@@ -1757,7 +1757,7 @@ app.put("/api/leave-excuses/:id", async (req, res) => {
   }
   const { data: existing, error: existingErr } = await supabase.from("leave_excuses").select(
     `
-            id, start_date, end_date,
+            id, excuse_type, reason, start_date, end_date,
             leave_excuse_prefects ( prefect_id )
         `
   ).eq("id", id).maybeSingle();
@@ -1848,7 +1848,17 @@ app.put("/api/leave-excuses/:id", async (req, res) => {
     res.json({ success: true, id });
     return;
   }
-  res.json({ success: true, excuse: mapLeaveExcuseRow(full) });
+  res.json({
+    success: true,
+    excuse: mapLeaveExcuseRow(full),
+    previous: {
+      excuseType: String(existing.excuse_type || ""),
+      startDate: oldStart,
+      endDate: oldEnd,
+      reason: existing.reason ?? null,
+      prefectIds: oldPrefectIds
+    }
+  });
 });
 app.delete("/api/leave-excuses/:id", async (req, res) => {
   const id = Number(req.params.id);
@@ -1858,7 +1868,7 @@ app.delete("/api/leave-excuses/:id", async (req, res) => {
   }
   const { data: existing, error: existingErr } = await supabase.from("leave_excuses").select(
     `
-            id, start_date, end_date,
+            id, excuse_type, start_date, end_date,
             leave_excuse_prefects ( prefect_id )
         `
   ).eq("id", id).maybeSingle();
@@ -1883,7 +1893,15 @@ app.delete("/api/leave-excuses/:id", async (req, res) => {
   await syncLeaveExcusesForDateRange(startDate, endDate, {
     clearPrefectIds: prefectIds
   });
-  res.json({ success: true });
+  res.json({
+    success: true,
+    previous: {
+      excuseType: String(existing.excuse_type || ""),
+      startDate,
+      endDate,
+      prefectCount: prefectIds.length
+    }
+  });
 });
 function parseGeneralAttendanceBody(body) {
   const name = String(body?.name || "").trim();
@@ -2340,6 +2358,39 @@ app.get("/api/special-events", async (_req, res) => {
     })
   });
 });
+async function suggestedEventExcuses(startAt, endAt) {
+  const startDate = String(startAt || "").slice(0, 10);
+  const endDate = String(endAt || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    return "";
+  }
+  const { data, error } = await supabase.from("leave_excuses").select(
+    `
+            id,
+            leave_excuse_prefects (
+                prefect_id,
+                prefects ( id, name, code, pin )
+            )
+        `
+  ).lte("start_date", endDate).gte("end_date", startDate);
+  if (error) {
+    if (!isMissingRelation(error.message)) {
+      console.error("leave_excuses for special event:", error.message);
+    }
+    return "";
+  }
+  const labels = /* @__PURE__ */ new Map();
+  for (const row of data || []) {
+    for (const member of row.leave_excuse_prefects || []) {
+      const prefect = member.prefects || {};
+      const id = Number(member.prefect_id ?? prefect.id);
+      if (!Number.isInteger(id) || id <= 0) continue;
+      const label = leaveExcusePrefectLabel(prefect);
+      if (label) labels.set(id, label);
+    }
+  }
+  return [...labels.values()].sort((a, b) => a.localeCompare(b, void 0, { sensitivity: "base" })).join("\n");
+}
 app.get("/api/special-events/:id", async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
@@ -2360,7 +2411,9 @@ app.get("/api/special-events/:id", async (req, res) => {
   let savedAt = event.attendance_saved_at || null;
   const excusesAt = event.excuses_applied_at || null;
   let attendanceUnavailable = false;
-  if (status === "ended" && !savedAt && !excusesAt) {
+  let attendanceJustSaved = false;
+  const prefetchOnly = req.get("x-hpa-prefetch") === "1";
+  if (status === "ended" && !savedAt && !excusesAt && !prefetchOnly) {
     const snap = await snapshotSpecialEventAttendance(event);
     if (!snap.ok) {
       if (!snap.missing) {
@@ -2370,6 +2423,7 @@ app.get("/api/special-events/:id", async (req, res) => {
       attendanceUnavailable = true;
     } else {
       savedAt = (/* @__PURE__ */ new Date()).toISOString();
+      attendanceJustSaved = true;
     }
   }
   const { data: prefects, error: prefectErr } = await supabase.from("prefects").select("id, pin, name, class, code, batch_id").order("name", { ascending: true });
@@ -2377,11 +2431,14 @@ app.get("/api/special-events/:id", async (req, res) => {
     res.status(500).json({ error: prefectErr.message });
     return;
   }
+  const suggestedExcused = excusesAt ? "" : await suggestedEventExcuses(event.start_at, event.end_at);
   const base = {
     ...mapSpecialEventRow(event, nowSl),
     attendanceSaved: Boolean(savedAt),
     excusesApplied: Boolean(excusesAt),
-    attendanceUnavailable
+    attendanceUnavailable,
+    attendanceJustSaved,
+    suggestedExcused
   };
   if (!savedAt) {
     let punches = [];
@@ -2478,7 +2535,7 @@ app.post("/api/special-events/:id/excuses", async (req, res) => {
     res.status(400).json({ error: "Invalid ID" });
     return;
   }
-  const { data: event, error } = await supabase.from("special_events").select("id, attendance_saved_at, excuses_applied_at").eq("id", id).maybeSingle();
+  const { data: event, error } = await supabase.from("special_events").select("id, name, attendance_saved_at, excuses_applied_at").eq("id", id).maybeSingle();
   if (error) {
     res.status(500).json({
       error: isEventAttendanceMissing(error.message) ? EVENT_ATTENDANCE_MIGRATION : error.message
@@ -2571,6 +2628,7 @@ app.post("/api/special-events/:id/excuses", async (req, res) => {
   console.log(`Special event excuses applied: ${id} (${present} present, ${excused} excused, ${traitors} traitors)`);
   res.json({
     success: true,
+    eventName: event.name,
     unmatched: unmatchedTokens,
     present,
     excused,
@@ -2616,11 +2674,11 @@ app.put("/api/special-events/:id", async (req, res) => {
   }
   let existing = null;
   let fetchErr = null;
-  const primary = await supabase.from("special_events").select("id, start_at, end_at, attendance_saved_at").eq("id", id).maybeSingle();
+  const primary = await supabase.from("special_events").select("id, name, start_at, end_at, attendance_saved_at").eq("id", id).maybeSingle();
   existing = primary.data;
   fetchErr = primary.error;
   if (fetchErr && /attendance_saved_at/.test(fetchErr.message)) {
-    const fallback = await supabase.from("special_events").select("id, start_at, end_at").eq("id", id).maybeSingle();
+    const fallback = await supabase.from("special_events").select("id, name, start_at, end_at").eq("id", id).maybeSingle();
     existing = fallback.data;
     fetchErr = fallback.error;
   }
@@ -2652,7 +2710,12 @@ app.put("/api/special-events/:id", async (req, res) => {
   console.log(`Special event updated: ${id}`);
   res.json({
     success: true,
-    ...mapSpecialEventRow(event, getSriLankanTimeString())
+    ...mapSpecialEventRow(event, getSriLankanTimeString()),
+    previous: {
+      name: existing.name,
+      startAt: existing.start_at,
+      endAt: existing.end_at
+    }
   });
 });
 app.delete("/api/special-events/:id", async (req, res) => {
@@ -2661,7 +2724,7 @@ app.delete("/api/special-events/:id", async (req, res) => {
     res.status(400).json({ error: "Invalid ID" });
     return;
   }
-  const { data: existing, error: fetchErr } = await supabase.from("special_events").select("id").eq("id", id).maybeSingle();
+  const { data: existing, error: fetchErr } = await supabase.from("special_events").select("id, name, start_at, end_at").eq("id", id).maybeSingle();
   if (fetchErr) {
     res.status(500).json({ error: fetchErr.message });
     return;
@@ -2676,7 +2739,13 @@ app.delete("/api/special-events/:id", async (req, res) => {
     return;
   }
   console.log(`Special event deleted: ${id}`);
-  res.json({ success: true, id });
+  res.json({
+    success: true,
+    id,
+    name: existing.name,
+    startAt: existing.start_at,
+    endAt: existing.end_at
+  });
 });
 app.get("/api/gate-sheet", async (_req, res) => {
   const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("*").order("name", { ascending: true });
@@ -3155,12 +3224,25 @@ app.delete("/api/tie-duties/:id", async (req, res) => {
     res.status(400).json({ error: "Invalid ID" });
     return;
   }
+  const { data: existing, error: fetchErr } = await supabase.from("tie_duties").select("id, duty_date, prefect_count").eq("id", id).maybeSingle();
+  if (fetchErr) {
+    res.status(500).json({ error: fetchErr.message });
+    return;
+  }
+  if (!existing) {
+    res.status(404).json({ error: "Tie duty not found" });
+    return;
+  }
   const { error } = await supabase.from("tie_duties").delete().eq("id", id);
   if (error) {
     res.status(500).json({ error: error.message });
     return;
   }
-  res.json({ success: true });
+  res.json({
+    success: true,
+    dutyDate: existing.duty_date,
+    prefectCount: existing.prefect_count
+  });
 });
 app.get("/api/prefects", async (_req, res) => {
   const { data: rows, error } = await supabase.from("prefects").select("*").order("name", { ascending: true });
@@ -3240,7 +3322,13 @@ app.put("/api/prefects/:id", async (req, res) => {
     class: updated.class || null,
     code: updated.code || null,
     pin: updated.pin,
-    registered: !!updated.registered
+    registered: !!updated.registered,
+    previous: {
+      name: existing.name,
+      class: existing.class || null,
+      code: existing.code || null,
+      pin: existing.pin
+    }
   });
 });
 app.delete("/api/prefects/:id", async (req, res) => {
@@ -3268,6 +3356,9 @@ app.delete("/api/prefects/:id", async (req, res) => {
   console.log(`Deleted attendance records for PIN ${prefect.pin}`);
   res.json({
     success: true,
+    name: prefect.name,
+    code: prefect.code || null,
+    pin: prefect.pin,
     deviceCleanup: devices.size > 0 ? "queued" : "pending"
   });
 });
@@ -3437,7 +3528,10 @@ app.put("/api/suspensions/:id", async (req, res) => {
     res.status(500).json({ error: error.message });
     return;
   }
-  res.json({ suspension: serializeSuspension(data) });
+  res.json({
+    suspension: serializeSuspension(data),
+    previous: serializeSuspension(existing)
+  });
 });
 async function prefectIdForPin(pin) {
   const { data } = await supabase.from("prefects").select("id").eq("pin", pin).maybeSingle();
@@ -3487,12 +3581,21 @@ app.delete("/api/suspensions/:id", async (req, res) => {
     res.status(400).json({ error: "Invalid ID" });
     return;
   }
+  const { data: existing, error: fetchErr } = await supabase.from("prefect_suspensions").select("*").eq("id", id).maybeSingle();
+  if (fetchErr) {
+    res.status(500).json({ error: fetchErr.message });
+    return;
+  }
+  if (!existing) {
+    res.status(404).json({ error: "Suspension not found" });
+    return;
+  }
   const { error } = await supabase.from("prefect_suspensions").delete().eq("id", id);
   if (error) {
     res.status(500).json({ error: error.message });
     return;
   }
-  res.json({ success: true });
+  res.json({ success: true, previous: serializeSuspension(existing) });
 });
 app.post("/api/debug/command", (req, res) => {
   const command = String(req.body?.command || "").trim();
