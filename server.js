@@ -24,8 +24,48 @@ var import_dotenv = __toESM(require("dotenv"));
 var import_express = __toESM(require("express"));
 var import_crypto = require("crypto");
 var import_supabase_js = require("@supabase/supabase-js");
-var import_sanitize = require("./sanitize");
 import_dotenv.default.config();
+const SECRET_KEYS = /* @__PURE__ */ new Set([
+  "password",
+  "confirmPassword",
+  "currentPassword",
+  "newPassword",
+  "confirm"
+]);
+const MAX_TEXT = 2e4;
+const MAX_SECRET = 1024;
+function sanitizeText(value) {
+  let text = value.replace(/\u0000/g, "");
+  text = text.replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  text = text.replace(/[\u200B-\u200D\uFEFF\u202A-\u202E\u2066-\u2069]/g, "");
+  text = text.normalize("NFKC");
+  text = text.replace(/<\/?[a-z][^>\n]*>/gi, "");
+  text = text.trim();
+  if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT);
+  return text;
+}
+function sanitizeSecret(value) {
+  let text = value.replace(/\u0000/g, "");
+  text = text.replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  if (text.length > MAX_SECRET) text = text.slice(0, MAX_SECRET);
+  return text;
+}
+function sanitizeData(value, key) {
+  if (typeof value === "string") {
+    return key && SECRET_KEYS.has(key) ? sanitizeSecret(value) : sanitizeText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeData(item));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [childKey, nested] of Object.entries(value)) {
+      out[childKey] = sanitizeData(nested, childKey);
+    }
+    return out;
+  }
+  return value;
+}
 const app = (0, import_express.default)();
 const PORT = 8088;
 const supabaseUrl = process.env.SUPABASE_URL;
@@ -61,13 +101,13 @@ app.use((req, _res, next) => {
     const params = new URLSearchParams(original.slice(queryAt + 1));
     const cleaned = new URLSearchParams();
     for (const [key, value] of params) {
-      cleaned.append((0, import_sanitize.sanitizeText)(key), (0, import_sanitize.sanitizeText)(value));
+      cleaned.append(sanitizeText(key), sanitizeText(value));
     }
     const search = cleaned.toString();
     req.url = search ? `${path}?${search}` : path;
   }
   if (req.body && typeof req.body === "object") {
-    req.body = (0, import_sanitize.sanitizeData)(req.body);
+    req.body = sanitizeData(req.body);
   }
   next();
 });
