@@ -4,6 +4,7 @@ dotenv.config();
 import express, { Request, Response } from "express";
 import { randomInt } from "crypto";
 import { createClient } from "@supabase/supabase-js";
+import { sanitizeData, sanitizeText } from "./sanitize";
 
 const app = express();
 
@@ -48,6 +49,34 @@ app.use((req: Request, res: Response, next) => {
     if (req.method === "OPTIONS") {
         res.sendStatus(204);
         return;
+    }
+
+    next();
+});
+
+// Clean every field on /api before a route reads it. Device traffic
+// on /iclock is left alone.
+app.use((req: Request, _res: Response, next) => {
+    const original = req.originalUrl || req.url;
+    if (!original.startsWith("/api")) {
+        next();
+        return;
+    }
+
+    const queryAt = original.indexOf("?");
+    if (queryAt !== -1) {
+        const path = original.slice(0, queryAt);
+        const params = new URLSearchParams(original.slice(queryAt + 1));
+        const cleaned = new URLSearchParams();
+        for (const [key, value] of params) {
+            cleaned.append(sanitizeText(key), sanitizeText(value));
+        }
+        const search = cleaned.toString();
+        req.url = search ? `${path}?${search}` : path;
+    }
+
+    if (req.body && typeof req.body === "object") {
+        req.body = sanitizeData(req.body);
     }
 
     next();
@@ -1927,6 +1956,13 @@ app.put("/api/settings", async (req: Request, res: Response) => {
     });
 });
 
+function entriesWithStatusChange(
+    entries: { prefectId: number; status: string }[],
+    current: Map<number, string>
+): { prefectId: number; status: string }[] {
+    return entries.filter((entry) => current.get(entry.prefectId) !== entry.status);
+}
+
 /**
  * POST /api/gate-attendance/:date
  *
@@ -1935,7 +1971,8 @@ app.put("/api/settings", async (req: Request, res: Response) => {
  * Status must be one of Present | Absent | Late | EG | ES | Traitor | To be marked.
  *
  * Once saved, further saves are rejected with 409 unless force=true
- * (used for superuser edits and post-save excuse application).
+ * (superuser edits). A superuser edit writes only the prefect rows
+ * whose status changed.
  */
 app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
     const date = String(req.params.date || "");
@@ -1997,11 +2034,38 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
         return;
     }
 
-    const now = new Date().toISOString();
-    const upsertRows = entries.map((e) => ({
-        date,
-        prefect_id: Number(e.prefectId),
+    let rowsToSave = entries.map((e) => ({
+        prefectId: Number(e.prefectId),
         status: String(e.status),
+    }));
+    const alreadySaved = Boolean(savedRows && savedRows.length > 0);
+    if (alreadySaved && force) {
+        const { data: existingRows, error: existingErr } = await supabase
+            .from("gate_attendance")
+            .select("prefect_id, status")
+            .eq("date", date);
+
+        if (existingErr) {
+            res.status(500).json({ error: existingErr.message });
+            return;
+        }
+
+        const current = new Map<number, string>();
+        for (const row of existingRows || []) {
+            current.set(Number((row as any).prefect_id), String((row as any).status));
+        }
+        rowsToSave = entriesWithStatusChange(rowsToSave, current);
+        if (rowsToSave.length === 0) {
+            res.json({ success: true, saved: true, count: 0, leaveExcusesApplied: null });
+            return;
+        }
+    }
+
+    const now = new Date().toISOString();
+    const upsertRows = rowsToSave.map((e) => ({
+        date,
+        prefect_id: e.prefectId,
+        status: e.status,
         saved: true,
         updated_at: now,
     }));
@@ -2017,10 +2081,18 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
 
     console.log(`Gate attendance saved for ${date} (${upsertRows.length} prefects)`);
 
-    // Auto-apply any leave excuses covering this date.
-    const leaveApply = await applyLeaveExcuseOverlayToDate(date);
-    if (!leaveApply.ok && !leaveApply.skipped) {
-        console.error(`leave excuse apply after gate save (${date}):`, leaveApply.error);
+    // Leave excuses are applied on the first save. A superuser edit must
+    // not rewrite any other prefect's row.
+    let leaveApply: Awaited<ReturnType<typeof applyLeaveExcuseOverlayToDate>> = {
+        ok: true,
+        appliedEs: 0,
+        appliedEg: 0,
+    };
+    if (!(alreadySaved && force)) {
+        leaveApply = await applyLeaveExcuseOverlayToDate(date);
+        if (!leaveApply.ok && !leaveApply.skipped) {
+            console.error(`leave excuse apply after gate save (${date}):`, leaveApply.error);
+        }
     }
 
     res.json({
@@ -2040,7 +2112,8 @@ app.post("/api/gate-attendance/:date", async (req: Request, res: Response) => {
  * Body: { entries: [{ prefectId, status }], force?: boolean }
  *
  * Once saved, further saves are rejected with 409 unless force=true
- * (superuser edits).
+ * (superuser edits). A superuser edit writes only the prefect rows
+ * whose status changed.
  */
 app.post("/api/slot-attendance/:date/:slot", async (req: Request, res: Response) => {
     const date = String(req.params.date || "");
@@ -2115,12 +2188,40 @@ app.post("/api/slot-attendance/:date/:slot", async (req: Request, res: Response)
         return;
     }
 
+    let rowsToSave = entries.map((e) => ({
+        prefectId: Number(e.prefectId),
+        status: String(e.status),
+    }));
+    const alreadySaved = Boolean(savedRows && savedRows.length > 0);
+    if (alreadySaved && force) {
+        const { data: existingRows, error: existingErr } = await supabase
+            .from("slot_attendance")
+            .select("prefect_id, status")
+            .eq("date", date)
+            .eq("slot", slot);
+
+        if (existingErr) {
+            res.status(500).json({ error: existingErr.message });
+            return;
+        }
+
+        const current = new Map<number, string>();
+        for (const row of existingRows || []) {
+            current.set(Number((row as any).prefect_id), String((row as any).status));
+        }
+        rowsToSave = entriesWithStatusChange(rowsToSave, current);
+        if (rowsToSave.length === 0) {
+            res.json({ success: true, saved: true, count: 0, slot });
+            return;
+        }
+    }
+
     const now = new Date().toISOString();
-    const upsertRows = entries.map((e) => ({
+    const upsertRows = rowsToSave.map((e) => ({
         date,
         slot,
-        prefect_id: Number(e.prefectId),
-        status: String(e.status),
+        prefect_id: e.prefectId,
+        status: e.status,
         saved: true,
         updated_at: now,
     }));
@@ -2798,25 +2899,29 @@ app.post("/api/gate-attendance/:date/excuses", async (req: Request, res: Respons
     }
 
     const now = new Date().toISOString();
-    const upsertRows = [...next.entries()].map(([prefectId, status]) => ({
-        date,
-        prefect_id: prefectId,
-        status,
-        saved: true,
-        updated_at: now,
-    }));
+    const upsertRows = [...next.entries()]
+        .filter(([prefectId, status]) => statusByPrefect.get(prefectId) !== status)
+        .map(([prefectId, status]) => ({
+            date,
+            prefect_id: prefectId,
+            status,
+            saved: true,
+            updated_at: now,
+        }));
 
-    const { error: upsertErr } = await supabase
-        .from("gate_attendance")
-        .upsert(upsertRows, { onConflict: "date,prefect_id" });
+    if (upsertRows.length > 0) {
+        const { error: upsertErr } = await supabase
+            .from("gate_attendance")
+            .upsert(upsertRows, { onConflict: "date,prefect_id" });
 
-    if (upsertErr) {
-        res.status(500).json({ error: upsertErr.message });
-        return;
+        if (upsertErr) {
+            res.status(500).json({ error: upsertErr.message });
+            return;
+        }
     }
 
     console.log(
-        `Excuses applied for ${date}: ES=${appliedEs} EG=${appliedEg} unmatched=${unmatched.length}`
+        `Excuses applied for ${date}: ES=${appliedEs} EG=${appliedEg} unmatched=${unmatched.length} updated=${upsertRows.length}`
     );
 
     res.json({
@@ -3461,6 +3566,7 @@ app.post("/api/general-attendance", async (req: Request, res: Response) => {
  *
  * Update name, date, and prefect statuses.
  * Body: { name, date, entries?: [{ prefectId, status }] }
+ * Only prefect rows whose status changed are written.
  */
 app.put("/api/general-attendance/:id", async (req: Request, res: Response) => {
     const id = Number(req.params.id);
@@ -3477,7 +3583,7 @@ app.put("/api/general-attendance/:id", async (req: Request, res: Response) => {
 
     const { data: existing, error: fetchErr } = await supabase
         .from("general_attendance")
-        .select("id")
+        .select("id, name, date")
         .eq("id", id)
         .maybeSingle();
 
@@ -3497,31 +3603,54 @@ app.put("/api/general-attendance/:id", async (req: Request, res: Response) => {
         return;
     }
 
+    const { data: existingEntries, error: entriesErr } = await supabase
+        .from("general_attendance_entries")
+        .select("prefect_id, status")
+        .eq("record_id", id);
+
+    if (entriesErr) {
+        res.status(500).json({ error: entriesErr.message });
+        return;
+    }
+
+    const current = new Map<number, string>();
+    for (const row of existingEntries || []) {
+        current.set(Number((row as any).prefect_id), String((row as any).status));
+    }
+    const changedEntries = entriesWithStatusChange(parsed.entries, current);
+    const headerChanged =
+        String((existing as any).name || "") !== parsed.name ||
+        String((existing as any).date || "") !== parsed.date;
+
     const now = new Date().toISOString();
-    const { error: updateErr } = await supabase
-        .from("general_attendance")
-        .update({ name: parsed.name, date: parsed.date, updated_at: now })
-        .eq("id", id);
+    if (headerChanged || changedEntries.length > 0) {
+        const { error: updateErr } = await supabase
+            .from("general_attendance")
+            .update({ name: parsed.name, date: parsed.date, updated_at: now })
+            .eq("id", id);
 
-    if (updateErr) {
-        res.status(500).json({ error: updateErr.message });
-        return;
+        if (updateErr) {
+            res.status(500).json({ error: updateErr.message });
+            return;
+        }
     }
 
-    const upsertErr = await upsertGeneralAttendanceEntries(id, parsed.entries);
-    if (upsertErr) {
-        res.status(500).json({ error: upsertErr });
-        return;
+    if (changedEntries.length > 0) {
+        const upsertErr = await upsertGeneralAttendanceEntries(id, changedEntries);
+        if (upsertErr) {
+            res.status(500).json({ error: upsertErr });
+            return;
+        }
     }
 
-    console.log(`General attendance updated: ${id} (${parsed.entries.length} prefects)`);
+    console.log(`General attendance updated: ${id} (${changedEntries.length} prefects)`);
 
     res.json({
         success: true,
         id,
         name: parsed.name,
         date: parsed.date,
-        count: parsed.entries.length,
+        count: changedEntries.length,
     });
 });
 
@@ -4188,14 +4317,16 @@ app.post("/api/special-events/:id/excuses", async (req: Request, res: Response) 
 
     const signedAt = new Map<number, string | null>();
     const presentIds = new Set<number>();
+    const currentStatus = new Map<number, string>();
     for (const row of savedRows || []) {
         const prefectId = Number(row.prefect_id);
+        currentStatus.set(prefectId, String(row.status));
         if (row.status === "Present") presentIds.add(prefectId);
         if (row.signed_in_at) signedAt.set(prefectId, String(row.signed_in_at));
     }
 
     const nowIso = new Date().toISOString();
-    const rows = roster.map((p) => {
+    const decided = roster.map((p) => {
         let status = "Traitor";
         if (presentIds.has(p.id)) status = "Present";
         else if (matchedIds.has(p.id)) status = "EG";
@@ -4207,15 +4338,18 @@ app.post("/api/special-events/:id/excuses", async (req: Request, res: Response) 
             updated_at: nowIso,
         };
     });
+    const rows = decided.filter((row) => currentStatus.get(row.prefect_id) !== row.status);
 
-    const upsertErr = await upsertSpecialEventEntries(rows);
-    if (upsertErr) {
-        res.status(500).json({
-            error: isEventAttendanceMissing(upsertErr)
-                ? EVENT_ATTENDANCE_MIGRATION
-                : upsertErr,
-        });
-        return;
+    if (rows.length > 0) {
+        const upsertErr = await upsertSpecialEventEntries(rows);
+        if (upsertErr) {
+            res.status(500).json({
+                error: isEventAttendanceMissing(upsertErr)
+                    ? EVENT_ATTENDANCE_MIGRATION
+                    : upsertErr,
+            });
+            return;
+        }
     }
 
     const { error: markErr } = await supabase
@@ -4232,9 +4366,9 @@ app.post("/api/special-events/:id/excuses", async (req: Request, res: Response) 
         return;
     }
 
-    const present = rows.filter((row) => row.status === "Present").length;
-    const excused = rows.filter((row) => row.status === "EG").length;
-    const traitors = rows.filter((row) => row.status === "Traitor").length;
+    const present = decided.filter((row) => row.status === "Present").length;
+    const excused = decided.filter((row) => row.status === "EG").length;
+    const traitors = decided.filter((row) => row.status === "Traitor").length;
     console.log(`Special event excuses applied: ${id} (${present} present, ${excused} excused, ${traitors} traitors)`);
     res.json({
         success: true,
