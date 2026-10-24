@@ -2141,8 +2141,132 @@ function earliestPunchByPin(rows) {
   }
   return first;
 }
+const EVENT_ATTENDANCE_MIGRATION = "Event attendance is not set up yet. Run migrations/special-event-attendance.sql in the Supabase SQL editor.";
+function isEventAttendanceMissing(message) {
+  return /special_event_entries|attendance_saved_at|excuses_applied_at/i.test(message) && isMissingRelation(message);
+}
+function clockFromTimestamp(timestamp) {
+  const part = String(timestamp || "").trim().split(" ")[1];
+  return part || null;
+}
+function prefectEventRow(p) {
+  return {
+    prefectId: p.id,
+    pin: p.pin,
+    name: p.name,
+    class: p.class || null,
+    code: p.code || null,
+    batchId: p.batch_id ?? null
+  };
+}
+async function upsertSpecialEventEntries(rows) {
+  const size = 200;
+  for (let i = 0; i < rows.length; i += size) {
+    const { error } = await supabase.from("special_event_entries").upsert(rows.slice(i, i + size), { onConflict: "event_id,prefect_id" });
+    if (error) return error.message;
+  }
+  return null;
+}
+async function snapshotSpecialEventAttendance(event) {
+  const fail = (message) => ({
+    ok: false,
+    missing: isEventAttendanceMissing(message),
+    error: isEventAttendanceMissing(message) ? EVENT_ATTENDANCE_MIGRATION : message
+  });
+  const { data: prefects, error: prefectErr } = await supabase.from("prefects").select("id, pin");
+  if (prefectErr) return fail(prefectErr.message);
+  let punches = [];
+  try {
+    punches = await punchesInWindow(event.start_at, event.end_at);
+  } catch (err) {
+    return fail(err?.message || String(err));
+  }
+  const firstPunch = earliestPunchByPin(punches);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const rows = (prefects || []).flatMap((p) => {
+    const punch = firstPunch.get(String(p.pin));
+    if (!punch) return [];
+    const signedIn = String(punch.timestamp || "").trim();
+    return [
+      {
+        event_id: event.id,
+        prefect_id: p.id,
+        status: "Present",
+        signed_in_at: signedIn || null,
+        updated_at: nowIso
+      }
+    ];
+  });
+  if (rows.length > 0) {
+    const upsertErr = await upsertSpecialEventEntries(rows);
+    if (upsertErr) return fail(upsertErr);
+  }
+  const { error: markErr } = await supabase.from("special_events").update({ attendance_saved_at: nowIso, updated_at: nowIso }).eq("id", event.id).is("attendance_saved_at", null);
+  if (markErr) return fail(markErr.message);
+  return { ok: true };
+}
+function matchSpecialEventExcuses(text, prefects) {
+  const byExact = /* @__PURE__ */ new Map();
+  const bySurname = /* @__PURE__ */ new Map();
+  const byCodeDigits = /* @__PURE__ */ new Map();
+  const push = (map, key, id) => {
+    if (!key) return;
+    const list = map.get(key);
+    if (list) {
+      if (!list.includes(id)) list.push(id);
+    } else {
+      map.set(key, [id]);
+    }
+  };
+  for (const p of prefects) {
+    push(byExact, normalizeExcuseKey(p.name), p.id);
+    push(byExact, normalizeExcuseKey(p.pin), p.id);
+    if (p.class) push(byExact, normalizeExcuseKey(`${p.name} ${p.class}`), p.id);
+    if (p.code) {
+      const codeKey = normalizeExcuseKey(p.code);
+      push(byExact, codeKey, p.id);
+      const digits = codeKey.replace(/^[a-z]+/, "");
+      if (digits) push(byCodeDigits, digits, p.id);
+    }
+    const parts = String(p.name || "").trim().split(/\s+/);
+    const surname = parts.length ? parts[parts.length - 1] : "";
+    push(bySurname, normalizeExcuseKey(surname), p.id);
+  }
+  const indexes = { byExact, bySurname, byCodeDigits };
+  const resolve = (token) => {
+    const direct = resolveExcuseToken(token, indexes);
+    if (direct != null) return direct;
+    const withoutClass = token.replace(/\s+[-–—]\s+\S+.*$/, "").trim();
+    if (withoutClass && withoutClass !== token) {
+      return resolveExcuseToken(withoutClass, indexes);
+    }
+    return null;
+  };
+  const stripped = String(text || "").split(/\r?\n/).map((line) => line.replace(/^\s*(?:\d+\s*[\.\)\-:]\s+|[-•*]\s+)/, "")).join("\n");
+  const tokens = parseExcuseTokens(stripped);
+  const matchedIds = /* @__PURE__ */ new Set();
+  const unmatchedTokens = [];
+  for (const token of tokens) {
+    const cleaned = token.replace(/^\s*(?:\d+\s*[\.\)\-:]\s+|[-•*]\s+)/, "").trim();
+    const id = resolve(cleaned || token);
+    if (id != null) matchedIds.add(id);
+    else unmatchedTokens.push(cleaned || token);
+  }
+  return { matchedIds, unmatchedTokens };
+}
 app.get("/api/special-events", async (_req, res) => {
-  const { data: events, error } = await supabase.from("special_events").select("id, name, start_at, end_at, created_at, updated_at").order("start_at", { ascending: false }).order("id", { ascending: false });
+  let events = null;
+  let error = null;
+  const listed = await supabase.from("special_events").select(
+    "id, name, start_at, end_at, created_at, updated_at, attendance_saved_at, excuses_applied_at"
+  ).order("start_at", { ascending: false }).order("id", { ascending: false });
+  events = listed.data;
+  error = listed.error;
+  if (error && /attendance_saved_at|excuses_applied_at/.test(error.message)) {
+    const fallback = await supabase.from("special_events").select("id, name, start_at, end_at, created_at, updated_at").order("start_at", { ascending: false }).order("id", { ascending: false });
+    events = fallback.data;
+    error = fallback.error;
+  }
   if (error) {
     if (isMissingRelation(error.message)) {
       res.json({ events: [] });
@@ -2156,39 +2280,62 @@ app.get("/api/special-events", async (_req, res) => {
     res.json({ events: [] });
     return;
   }
-  const minStart = list.reduce(
-    (min, row) => row.start_at < min ? row.start_at : min,
-    list[0].start_at
-  );
-  const maxEnd = list.reduce(
-    (max, row) => row.end_at > max ? row.end_at : max,
-    list[0].end_at
-  );
+  const savedIds = list.filter((row) => row.attendance_saved_at).map((row) => row.id);
+  const savedPresent = /* @__PURE__ */ new Map();
+  if (savedIds.length > 0) {
+    const { data: entryRows, error: entryErr } = await supabase.from("special_event_entries").select("event_id").in("event_id", savedIds).eq("status", "Present");
+    if (entryErr && !isEventAttendanceMissing(entryErr.message)) {
+      res.status(500).json({ error: entryErr.message });
+      return;
+    }
+    for (const row of entryRows || []) {
+      const eventId = Number(row.event_id);
+      savedPresent.set(eventId, (savedPresent.get(eventId) || 0) + 1);
+    }
+  }
+  const unsaved = list.filter((row) => !row.attendance_saved_at);
   let punches = [];
-  try {
-    punches = await punchesInWindow(minStart, maxEnd);
-  } catch (err) {
-    res.status(500).json({ error: err.message || String(err) });
-    return;
+  let prefectPins = /* @__PURE__ */ new Set();
+  if (unsaved.length > 0) {
+    const minStart = unsaved.reduce(
+      (min, row) => row.start_at < min ? row.start_at : min,
+      unsaved[0].start_at
+    );
+    const maxEnd = unsaved.reduce(
+      (max, row) => row.end_at > max ? row.end_at : max,
+      unsaved[0].end_at
+    );
+    try {
+      punches = await punchesInWindow(minStart, maxEnd);
+    } catch (err) {
+      res.status(500).json({ error: err.message || String(err) });
+      return;
+    }
+    const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("pin");
+    if (prefectErr) {
+      res.status(500).json({ error: prefectErr.message });
+      return;
+    }
+    prefectPins = new Set((prefectRows || []).map((p) => String(p.pin)));
   }
-  const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("pin");
-  if (prefectErr) {
-    res.status(500).json({ error: prefectErr.message });
-    return;
-  }
-  const prefectPins = new Set((prefectRows || []).map((p) => String(p.pin)));
   const now = getSriLankanTimeString();
   res.json({
     events: list.map((row) => {
-      const pins = /* @__PURE__ */ new Set();
-      for (const punch of punches) {
-        if (!prefectPins.has(String(punch.pin))) continue;
-        if (punch.timestamp < row.start_at || punch.timestamp > row.end_at) continue;
-        pins.add(String(punch.pin));
+      let presentCount = savedPresent.get(row.id) || 0;
+      if (!row.attendance_saved_at) {
+        const pins = /* @__PURE__ */ new Set();
+        for (const punch of punches) {
+          if (!prefectPins.has(String(punch.pin))) continue;
+          if (punch.timestamp < row.start_at || punch.timestamp > row.end_at) continue;
+          pins.add(String(punch.pin));
+        }
+        presentCount = pins.size;
       }
       return {
         ...mapSpecialEventRow(row, now),
-        presentCount: pins.size
+        presentCount,
+        attendanceSaved: Boolean(row.attendance_saved_at),
+        excusesApplied: Boolean(row.excuses_applied_at)
       };
     })
   });
@@ -2208,47 +2355,226 @@ app.get("/api/special-events/:id", async (req, res) => {
     res.status(404).json({ error: "Event not found" });
     return;
   }
+  const nowSl = getSriLankanTimeString();
+  const status = eventStatus(event.start_at, event.end_at, nowSl);
+  let savedAt = event.attendance_saved_at || null;
+  const excusesAt = event.excuses_applied_at || null;
+  let attendanceUnavailable = false;
+  if (status === "ended" && !savedAt && !excusesAt) {
+    const snap = await snapshotSpecialEventAttendance(event);
+    if (!snap.ok) {
+      if (!snap.missing) {
+        res.status(500).json({ error: snap.error });
+        return;
+      }
+      attendanceUnavailable = true;
+    } else {
+      savedAt = (/* @__PURE__ */ new Date()).toISOString();
+    }
+  }
   const { data: prefects, error: prefectErr } = await supabase.from("prefects").select("id, pin, name, class, code, batch_id").order("name", { ascending: true });
   if (prefectErr) {
     res.status(500).json({ error: prefectErr.message });
     return;
   }
-  let punches = [];
-  try {
-    punches = await punchesInWindow(event.start_at, event.end_at);
-  } catch (err) {
-    res.status(500).json({ error: err.message || String(err) });
+  const base = {
+    ...mapSpecialEventRow(event, nowSl),
+    attendanceSaved: Boolean(savedAt),
+    excusesApplied: Boolean(excusesAt),
+    attendanceUnavailable
+  };
+  if (!savedAt) {
+    let punches = [];
+    try {
+      punches = await punchesInWindow(event.start_at, event.end_at);
+    } catch (err) {
+      res.status(500).json({ error: err.message || String(err) });
+      return;
+    }
+    const firstPunch = earliestPunchByPin(punches);
+    const present = [];
+    const absent = [];
+    for (const p of prefects || []) {
+      const punch = firstPunch.get(String(p.pin));
+      const row = prefectEventRow(p);
+      if (punch) {
+        present.push({
+          ...row,
+          timestamp: punch.timestamp,
+          time: punch.time
+        });
+      } else {
+        absent.push(row);
+      }
+    }
+    present.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+    res.json({
+      ...base,
+      presentCount: present.length,
+      present,
+      absent,
+      entries: []
+    });
     return;
   }
-  const firstPunch = earliestPunchByPin(punches);
-  const present = [];
-  const absent = [];
-  for (const p of prefects || []) {
-    const punch = firstPunch.get(String(p.pin));
-    const row = {
-      prefectId: p.id,
-      pin: p.pin,
-      name: p.name,
-      class: p.class || null,
-      code: p.code || null,
-      batchId: p.batch_id ?? null
-    };
-    if (punch) {
-      present.push({
-        ...row,
-        timestamp: punch.timestamp,
-        time: punch.time
-      });
-    } else {
-      absent.push(row);
-    }
+  const { data: entryRows, error: entriesErr } = await supabase.from("special_event_entries").select("prefect_id, status, signed_in_at").eq("event_id", id);
+  if (entriesErr) {
+    res.status(500).json({
+      error: isEventAttendanceMissing(entriesErr.message) ? EVENT_ATTENDANCE_MIGRATION : entriesErr.message
+    });
+    return;
   }
-  present.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+  const byId = /* @__PURE__ */ new Map();
+  for (const row of entryRows || []) byId.set(Number(row.prefect_id), row);
+  if (!excusesAt) {
+    const present = [];
+    const absent = [];
+    for (const p of prefects || []) {
+      const saved = byId.get(Number(p.id));
+      const row = prefectEventRow(p);
+      if (saved?.status === "Present") {
+        present.push({
+          ...row,
+          timestamp: saved.signed_in_at,
+          time: clockFromTimestamp(saved.signed_in_at)
+        });
+      } else {
+        absent.push(row);
+      }
+    }
+    present.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+    res.json({
+      ...base,
+      presentCount: present.length,
+      present,
+      absent,
+      entries: []
+    });
+    return;
+  }
+  const entries = (prefects || []).flatMap((p) => {
+    const saved = byId.get(Number(p.id));
+    if (!saved) return [];
+    return [
+      {
+        ...prefectEventRow(p),
+        status: saved.status,
+        timestamp: saved.signed_in_at || null,
+        time: clockFromTimestamp(saved.signed_in_at)
+      }
+    ];
+  });
   res.json({
-    ...mapSpecialEventRow(event, getSriLankanTimeString()),
-    presentCount: present.length,
+    ...base,
+    presentCount: entries.filter((row) => row.status === "Present").length,
+    present: [],
+    absent: [],
+    entries
+  });
+});
+app.post("/api/special-events/:id/excuses", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const { data: event, error } = await supabase.from("special_events").select("id, attendance_saved_at, excuses_applied_at").eq("id", id).maybeSingle();
+  if (error) {
+    res.status(500).json({
+      error: isEventAttendanceMissing(error.message) ? EVENT_ATTENDANCE_MIGRATION : error.message
+    });
+    return;
+  }
+  if (!event) {
+    res.status(404).json({ error: "Event not found" });
+    return;
+  }
+  if (!event.attendance_saved_at) {
+    res.status(400).json({
+      error: "Attendance is saved when the sign-in window closes."
+    });
+    return;
+  }
+  if (event.excuses_applied_at) {
+    res.status(409).json({
+      error: "Excuses have already been saved for this event."
+    });
+    return;
+  }
+  const { data: prefects, error: prefectErr } = await supabase.from("prefects").select("id, pin, name, class, code");
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
+    return;
+  }
+  const roster = (prefects || []).map((p) => ({
+    id: p.id,
+    name: p.name,
+    class: p.class || null,
+    code: p.code || null,
+    pin: String(p.pin)
+  }));
+  const { matchedIds, unmatchedTokens } = matchSpecialEventExcuses(
+    String(req.body?.excused ?? ""),
+    roster
+  );
+  if (String(req.body?.excused ?? "").trim() && matchedIds.size === 0) {
+    res.status(400).json({
+      error: `No prefect matched: ${unmatchedTokens.slice(0, 8).join(", ")}. Use a code, full name, surname, or PIN.`,
+      unmatched: unmatchedTokens
+    });
+    return;
+  }
+  const { data: savedRows, error: savedErr } = await supabase.from("special_event_entries").select("prefect_id, status, signed_in_at").eq("event_id", id);
+  if (savedErr) {
+    res.status(500).json({
+      error: isEventAttendanceMissing(savedErr.message) ? EVENT_ATTENDANCE_MIGRATION : savedErr.message
+    });
+    return;
+  }
+  const signedAt = /* @__PURE__ */ new Map();
+  const presentIds = /* @__PURE__ */ new Set();
+  for (const row of savedRows || []) {
+    const prefectId = Number(row.prefect_id);
+    if (row.status === "Present") presentIds.add(prefectId);
+    if (row.signed_in_at) signedAt.set(prefectId, String(row.signed_in_at));
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const rows = roster.map((p) => {
+    let status = "Traitor";
+    if (presentIds.has(p.id)) status = "Present";
+    else if (matchedIds.has(p.id)) status = "EG";
+    return {
+      event_id: id,
+      prefect_id: p.id,
+      status,
+      signed_in_at: signedAt.get(p.id) || null,
+      updated_at: nowIso
+    };
+  });
+  const upsertErr = await upsertSpecialEventEntries(rows);
+  if (upsertErr) {
+    res.status(500).json({
+      error: isEventAttendanceMissing(upsertErr) ? EVENT_ATTENDANCE_MIGRATION : upsertErr
+    });
+    return;
+  }
+  const { error: markErr } = await supabase.from("special_events").update({ excuses_applied_at: nowIso, updated_at: nowIso }).eq("id", id).is("excuses_applied_at", null);
+  if (markErr) {
+    res.status(500).json({
+      error: isEventAttendanceMissing(markErr.message) ? EVENT_ATTENDANCE_MIGRATION : markErr.message
+    });
+    return;
+  }
+  const present = rows.filter((row) => row.status === "Present").length;
+  const excused = rows.filter((row) => row.status === "EG").length;
+  const traitors = rows.filter((row) => row.status === "Traitor").length;
+  console.log(`Special event excuses applied: ${id} (${present} present, ${excused} excused, ${traitors} traitors)`);
+  res.json({
+    success: true,
+    unmatched: unmatchedTokens,
     present,
-    absent
+    excused,
+    traitors
   });
 });
 app.post("/api/special-events", async (req, res) => {
@@ -2288,13 +2614,28 @@ app.put("/api/special-events/:id", async (req, res) => {
     res.status(400).json({ error: parsed.error });
     return;
   }
-  const { data: existing, error: fetchErr } = await supabase.from("special_events").select("id").eq("id", id).maybeSingle();
+  let existing = null;
+  let fetchErr = null;
+  const primary = await supabase.from("special_events").select("id, start_at, end_at, attendance_saved_at").eq("id", id).maybeSingle();
+  existing = primary.data;
+  fetchErr = primary.error;
+  if (fetchErr && /attendance_saved_at/.test(fetchErr.message)) {
+    const fallback = await supabase.from("special_events").select("id, start_at, end_at").eq("id", id).maybeSingle();
+    existing = fallback.data;
+    fetchErr = fallback.error;
+  }
   if (fetchErr) {
     res.status(500).json({ error: fetchErr.message });
     return;
   }
   if (!existing) {
     res.status(404).json({ error: "Event not found" });
+    return;
+  }
+  if (existing.attendance_saved_at && (parsed.startAt !== existing.start_at || parsed.endAt !== existing.end_at)) {
+    res.status(400).json({
+      error: "The sign-in window is locked because attendance has been saved."
+    });
     return;
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();

@@ -37,6 +37,8 @@
 --   tie_duty_members    Prefects randomly selected for each tie duty
 --   special_events      Named fingerprint sign-in windows; scans in
 --                       the window count for the event, not daily attendance
+--   special_event_entries  Saved roll after a window closes (Present,
+--                       EG, ES, Traitor) once excuses are applied
 
 -- -----------------------------------------------------------
 -- prefects
@@ -359,17 +361,35 @@ CREATE INDEX IF NOT EXISTS idx_tie_duty_members_duty
 -- for that event and are omitted from daily attendance reads.
 
 CREATE TABLE IF NOT EXISTS special_events (
-    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name        TEXT NOT NULL,
-    start_at    TEXT NOT NULL,  -- 'YYYY-MM-DD HH:MM:SS' (Sri Lanka)
-    end_at      TEXT NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    id                   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    start_at             TEXT NOT NULL,  -- 'YYYY-MM-DD HH:MM:SS' (Sri Lanka)
+    end_at               TEXT NOT NULL,
+    attendance_saved_at  TIMESTAMPTZ,
+    excuses_applied_at   TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT special_events_window_check CHECK (end_at > start_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_special_events_window
     ON special_events (start_at, end_at);
+
+-- Frozen sign-ins (Present) are written when the window ends.
+-- Excuses fill in EG and Traitor for everyone else.
+CREATE TABLE IF NOT EXISTS special_event_entries (
+    id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    event_id      BIGINT NOT NULL REFERENCES special_events(id) ON DELETE CASCADE,
+    prefect_id    BIGINT NOT NULL REFERENCES prefects(id) ON DELETE CASCADE,
+    status        TEXT NOT NULL CHECK (status IN ('Present', 'EG', 'ES', 'Traitor')),
+    signed_in_at  TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (event_id, prefect_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_special_event_entries_event
+    ON special_event_entries (event_id);
 
 -- -----------------------------------------------------------
 -- (Optional) Row-level security policies
@@ -393,6 +413,7 @@ ALTER TABLE leave_excuse_prefects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duties ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tie_duty_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE special_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE special_event_entries ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "Allow all for service_role" ON prefects
     FOR ALL USING (auth.role() = 'service_role');
@@ -440,4 +461,7 @@ CREATE POLICY "Allow all for service_role" ON tie_duty_members
     FOR ALL USING (auth.role() = 'service_role');
 
 CREATE POLICY "Allow all for service_role" ON special_events
+    FOR ALL USING (auth.role() = 'service_role');
+
+CREATE POLICY "Allow all for service_role" ON special_event_entries
     FOR ALL USING (auth.role() = 'service_role');
