@@ -1218,6 +1218,57 @@ app.post("/api/gate-attendance/:date", async (req, res) => {
     if (!leaveApply.ok && !leaveApply.skipped) {
       console.error(`leave excuse apply after gate save (${date}):`, leaveApply.error);
     }
+    const { data: fillPrefectRows, error: fillPrefectErr } = await supabase.from("prefects").select("id, name, code, pin");
+    if (fillPrefectErr) {
+      console.error(`unmarked fill after gate save (${date}):`, fillPrefectErr.message);
+    } else {
+      const fillPrefects = (fillPrefectRows || []).map((p) => ({
+        id: Number(p.id),
+        name: String(p.name || ""),
+        code: p.code == null ? null : String(p.code),
+        pin: String(p.pin || "")
+      }));
+      const { data: gateAfter, error: gateAfterErr } = await supabase.from("gate_attendance").select("prefect_id, status").eq("date", date);
+      if (gateAfterErr) {
+        console.error(`unmarked fill after gate save (${date}):`, gateAfterErr.message);
+      } else {
+        const current = /* @__PURE__ */ new Map();
+        for (const row of gateAfter || []) {
+          current.set(Number(row.prefect_id), String(row.status));
+        }
+        const next = /* @__PURE__ */ new Map();
+        for (const p of fillPrefects) {
+          next.set(p.id, current.get(p.id) || "To be marked");
+        }
+        const filled = await applyUnmarkedGateFill(
+          date,
+          next,
+          fillPrefects,
+          "keep"
+        );
+        if (!filled.ok) {
+          console.error(`unmarked fill after gate save (${date}):`, filled.error);
+        } else {
+          const fillNow = (/* @__PURE__ */ new Date()).toISOString();
+          const fillRows = [...next.entries()].filter(([id, status]) => current.get(id) !== status).map(([prefectId, status]) => ({
+            date,
+            prefect_id: prefectId,
+            status,
+            saved: true,
+            updated_at: fillNow
+          }));
+          if (fillRows.length > 0) {
+            const { error: fillUpsertErr } = await supabase.from("gate_attendance").upsert(fillRows, { onConflict: "date,prefect_id" });
+            if (fillUpsertErr) {
+              console.error(
+                `unmarked fill upsert after gate save (${date}):`,
+                fillUpsertErr.message
+              );
+            }
+          }
+        }
+      }
+    }
   }
   res.json({
     success: true,
@@ -1381,10 +1432,6 @@ function resolveExcuseToken(token, indexes) {
   if (bySurname != null) return bySurname;
   return null;
 }
-function canApplyExcuseStatus(status, kind) {
-  if (status === "Late") return kind === "EG";
-  return !status || status === "To be marked" || status === "Present" || status === "Traitor" || status === "Absent" || status === "ES" || status === "EG";
-}
 const MARKED_GATE_STATUSES = /* @__PURE__ */ new Set([
   "Present",
   "Absent",
@@ -1392,6 +1439,60 @@ const MARKED_GATE_STATUSES = /* @__PURE__ */ new Set([
   "EG",
   "ES"
 ]);
+async function applyUnmarkedGateFill(date, next, prefects, dutyLeftover) {
+  const dayOfWeek = dayOfWeekForDate(date);
+  const gateDutyIds = /* @__PURE__ */ new Set();
+  if (dayOfWeek >= 1 && dayOfWeek <= 5) {
+    const { data: dutyRows, error: dutyErr } = await supabase.from("gate_sheet").select("prefect_id").eq("day_of_week", dayOfWeek);
+    if (dutyErr) return { ok: false, error: dutyErr.message };
+    for (const row of dutyRows || []) {
+      gateDutyIds.add(Number(row.prefect_id));
+    }
+  }
+  let scanRows;
+  try {
+    scanRows = await fetchAllRows(
+      (from, to) => supabase.from("attendance_records").select("pin, time, timestamp").eq("date", date).range(from, to)
+    );
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+  let eventWindows;
+  try {
+    eventWindows = await loadSpecialEventWindows();
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+  const morningPins = /* @__PURE__ */ new Set();
+  for (const row of scanRows) {
+    if (isSpecialEventPunch(row.timestamp, eventWindows)) continue;
+    if (classifySignInSlot(row.time) === "morning") {
+      morningPins.add(String(row.pin));
+    }
+  }
+  let fillTraitor = 0;
+  let fillPresent = 0;
+  let fillAbsent = 0;
+  for (const p of prefects) {
+    const status = next.get(p.id) || "To be marked";
+    if (MARKED_GATE_STATUSES.has(status)) continue;
+    const hasMorning = morningPins.has(String(p.pin));
+    const hasDuty = gateDutyIds.has(p.id);
+    if (!hasMorning) {
+      next.set(p.id, "Traitor");
+      fillTraitor += 1;
+    } else if (!hasDuty) {
+      next.set(p.id, "Present");
+      fillPresent += 1;
+    } else if (dutyLeftover === "Absent") {
+      next.set(p.id, "Absent");
+      fillAbsent += 1;
+    } else if (status !== "To be marked") {
+      next.set(p.id, "To be marked");
+    }
+  }
+  return { ok: true, fillTraitor, fillPresent, fillAbsent };
+}
 const DATE_YYYY_MM_DD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const LEAVE_EXCUSE_TYPES = /* @__PURE__ */ new Set(["es", "eg", "both"]);
 function emptyLeaveExcuseOverlay() {
@@ -1485,13 +1586,9 @@ async function applyLeaveExcuseOverlayToDate(date) {
     const current = statusByPrefect.get(id) || "To be marked";
     let next = current;
     if (overlay.egIds.has(id)) {
-      if (canApplyExcuseStatus(current, "EG") || current === "ES") {
-        next = "EG";
-      }
+      next = "EG";
     } else if (overlay.esIds.has(id)) {
-      if (canApplyExcuseStatus(current, "ES")) {
-        next = "ES";
-      }
+      next = "ES";
     }
     if (next === current) continue;
     if (next === "EG") appliedEg++;
@@ -1658,22 +1755,16 @@ app.post("/api/gate-attendance/:date/excuses", async (req, res) => {
     const id = resolveExcuseToken(token, indexes);
     if (id == null) continue;
     matchedKeys.add(normalizeExcuseKey(token));
-    const current = next.get(id) || "";
-    if (canApplyExcuseStatus(current, "ES")) {
-      next.set(id, "ES");
-      appliedEsIds.add(id);
-    }
+    next.set(id, "ES");
+    appliedEsIds.add(id);
   }
   for (const token of egTokens) {
     const id = resolveExcuseToken(token, indexes);
     if (id == null) continue;
     matchedKeys.add(normalizeExcuseKey(token));
-    const current = next.get(id) || "";
-    if (canApplyExcuseStatus(current, "EG")) {
-      next.set(id, "EG");
-      appliedEgIds.add(id);
-      appliedEsIds.delete(id);
-    }
+    next.set(id, "EG");
+    appliedEgIds.add(id);
+    appliedEsIds.delete(id);
   }
   const unmatched = [...esTokens, ...egTokens].filter(
     (token) => !matchedKeys.has(normalizeExcuseKey(token))
@@ -1682,7 +1773,7 @@ app.post("/api/gate-attendance/:date/excuses", async (req, res) => {
   const appliedEg = appliedEgIds.size;
   if (appliedEs === 0 && appliedEg === 0) {
     res.status(400).json({
-      error: unmatched.length > 0 ? `No prefect matched: ${unmatched.slice(0, 8).join(", ")}${unmatched.length > 8 ? "\u2026" : ""}. Use code, full name, surname, or PIN.` : "No statuses were updated. Late can only be overwritten by EG.",
+      error: unmatched.length > 0 ? `No prefect matched: ${unmatched.slice(0, 8).join(", ")}${unmatched.length > 8 ? "\u2026" : ""}. Use code, full name, surname, or PIN.` : "No statuses were updated.",
       unmatched,
       appliedEs,
       appliedEg
@@ -1690,51 +1781,15 @@ app.post("/api/gate-attendance/:date/excuses", async (req, res) => {
     return;
   }
   if (unmatched.length === 0) {
-    const dayOfWeek = dayOfWeekForDate(date);
-    const gateDutyIds = /* @__PURE__ */ new Set();
-    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
-      const { data: dutyRows, error: dutyErr } = await supabase.from("gate_sheet").select("prefect_id").eq("day_of_week", dayOfWeek);
-      if (dutyErr) {
-        res.status(500).json({ error: dutyErr.message });
-        return;
-      }
-      for (const row of dutyRows || []) {
-        gateDutyIds.add(Number(row.prefect_id));
-      }
-    }
-    let scanRows;
-    try {
-      scanRows = await fetchAllRows(
-        (from, to) => supabase.from("attendance_records").select("pin, time, timestamp").eq("date", date).range(from, to)
-      );
-    } catch (err) {
-      res.status(500).json({ error: err.message || String(err) });
+    const filled = await applyUnmarkedGateFill(
+      date,
+      next,
+      prefects,
+      "Absent"
+    );
+    if (!filled.ok) {
+      res.status(500).json({ error: filled.error });
       return;
-    }
-    let eventWindows = [];
-    try {
-      eventWindows = await loadSpecialEventWindows();
-    } catch (err) {
-      res.status(500).json({ error: err.message || String(err) });
-      return;
-    }
-    const morningPins = /* @__PURE__ */ new Set();
-    for (const row of scanRows) {
-      if (isSpecialEventPunch(row.timestamp, eventWindows)) continue;
-      if (classifySignInSlot(row.time) === "morning") {
-        morningPins.add(String(row.pin));
-      }
-    }
-    for (const p of prefects) {
-      const status = next.get(p.id) || "To be marked";
-      if (MARKED_GATE_STATUSES.has(status)) continue;
-      if (!morningPins.has(String(p.pin))) {
-        next.set(p.id, "Traitor");
-      } else if (!gateDutyIds.has(p.id)) {
-        next.set(p.id, "Present");
-      } else {
-        next.set(p.id, "To be marked");
-      }
     }
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
