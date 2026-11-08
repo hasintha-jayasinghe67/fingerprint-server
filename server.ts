@@ -243,6 +243,37 @@ const DEVICE_TIMESTAMP_RE =
 /** PostgREST / Supabase default page size. */
 const SUPABASE_PAGE_SIZE = 1000;
 
+/**
+ * Remember a read for a few seconds.
+ * The dashboard polls often, and batches / suspensions / event windows
+ * barely change. Writers still hit the database directly.
+ */
+function memoRead<T>(ttlMs: number, load: () => Promise<T>): () => Promise<T> {
+    let value: T | undefined;
+    let freshUntil = 0;
+    let inflight: Promise<T> | null = null;
+
+    return () => {
+        if (value !== undefined && Date.now() < freshUntil) {
+            return Promise.resolve(value);
+        }
+        if (!inflight) {
+            inflight = load()
+                .then((next) => {
+                    value = next;
+                    freshUntil = Date.now() + ttlMs;
+                    inflight = null;
+                    return next;
+                })
+                .catch((err) => {
+                    inflight = null;
+                    throw err;
+                });
+        }
+        return inflight;
+    };
+}
+
 // ---------------------------------------------------------
 // Supabase helpers
 // ---------------------------------------------------------
@@ -767,6 +798,18 @@ async function handleAttendance(
         .filter(Boolean);
 
     let processed = 0;
+    // One row per punch in this upload. Duplicates inside the same
+    // body are collapsed so Postgres does not reject the batch.
+    const pendingPunches: {
+        pin: string;
+        timestamp: string;
+        date: string;
+        time: string;
+        status: string;
+        verify_mode: string;
+        device_sn: string;
+    }[] = [];
+    const seenPunch = new Set<string>();
 
     for (const line of lines) {
 
@@ -828,61 +871,25 @@ async function handleAttendance(
 
         attendanceLog.push(event);
 
-        // -------------------------------------------------
-        // Persist to database
-        // -------------------------------------------------
-
-        const user = users.get(pin);
-        // Try: in-memory cache first, then prefects table, then null
-        let name: string | null = user?.Name || null;
-        if (!name) {
-            const { data: prefectRow } = await supabase
-                .from("prefects")
-                .select("name")
-                .eq("pin", pin)
-                .single();
-            name = prefectRow?.name || null;
-        }
-
-        const { data: existing } = await supabase
-            .from("attendance_records")
-            .select("id")
-            .eq("pin", pin)
-            .eq("timestamp", timestamp)
-            .eq("device_sn", deviceSN)
-            .maybeSingle();
-
-        if (existing) {
-            console.log("Duplicate punch ignored:", pin, timestamp);
-        } else {
-            const { error: insertError } = await supabase
-                .from("attendance_records")
-                .insert({
-                    pin,
-                    name,
-                    timestamp,
-                    date: datePart,
-                    time: timePart,
-                    status,
-                    verify_mode: verifyMode,
-                    device_sn: deviceSN
-                });
-
-            if (insertError) {
-                // Unique (pin, timestamp, device_sn) — race with another insert.
-                const code = (insertError as { code?: string }).code;
-                if (code === "23505" || /duplicate|unique/i.test(insertError.message)) {
-                    console.log("Duplicate punch ignored:", pin, timestamp);
-                } else {
-                    console.error("Failed to insert attendance record:", insertError.message);
-                }
-            }
+        const punchKey = `${pin}|${timestamp}`;
+        if (!seenPunch.has(punchKey)) {
+            seenPunch.add(punchKey);
+            pendingPunches.push({
+                pin,
+                timestamp,
+                date: datePart,
+                time: timePart,
+                status,
+                verify_mode: verifyMode,
+                device_sn: deviceSN,
+            });
         }
 
         // -------------------------------------------------
         // Find user information
         // -------------------------------------------------
 
+        const user = users.get(pin);
         if (user) {
 
             console.log("\nUSER INFORMATION");
@@ -907,6 +914,41 @@ async function handleAttendance(
         }
 
         console.log("\n========================================\n");
+    }
+
+    if (pendingPunches.length > 0) {
+        const missingNames = [
+            ...new Set(
+                pendingPunches
+                    .map((row) => row.pin)
+                    .filter((pin) => !users.get(pin)?.Name)
+            ),
+        ];
+        const nameByPin = new Map<string, string>();
+        if (missingNames.length > 0) {
+            const { data: nameRows } = await supabase
+                .from("prefects")
+                .select("pin, name")
+                .in("pin", missingNames);
+            for (const row of nameRows || []) {
+                if (row.name) nameByPin.set(row.pin, row.name);
+            }
+        }
+
+        // ignoreDuplicates keeps a re-uploaded ATTLOG from failing the batch.
+        const { error: insertError } = await supabase
+            .from("attendance_records")
+            .upsert(
+                pendingPunches.map((row) => ({
+                    ...row,
+                    name: users.get(row.pin)?.Name || nameByPin.get(row.pin) || null,
+                })),
+                { onConflict: "pin,timestamp,device_sn", ignoreDuplicates: true }
+            );
+
+        if (insertError) {
+            console.error("Failed to insert attendance records:", insertError.message);
+        }
     }
 
     // Advance the per-device watermark so the next handshake does not
@@ -1413,22 +1455,61 @@ app.get("/api/debug/device-results", (_req: Request, res: Response) => {
  * otherwise late after 07:00; suspended prefects 15 minutes earlier), plus
  * `suspended` and the morning `deadline` that applied.
  */
+/** Short cache for reads the live log repeats on every refresh. */
+const readBatches = memoRead(12_000, loadBatchMap);
+const readSuspensions = memoRead(12_000, loadSuspensionMap);
+const readEventWindows = memoRead(12_000, loadSpecialEventWindows);
+
 app.get("/api/attendance", async (req: Request, res: Response) => {
     const dateFilter = String(req.query.date || "");
     const pinFilter = String(req.query.pin || "");
 
-    const batchMap = await loadBatchMap();
-    const suspensionMap = await loadSuspensionMap();
-    const lateExcusals = await loadLateExcusals(dateFilter || undefined);
-
-    // Fetch prefects so we only return house prefect attendance and can
-    // resolve batch / gate-duty late cutoffs by prefect id.
-    const { data: prefectRows, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("id, pin, batch_id");
-
-    if (prefectErr) {
-        res.status(500).json({ error: prefectErr.message });
+    // These lookups do not depend on each other. Waiting for them
+    // one after another was most of the dashboard's delay.
+    let batchMap: Awaited<ReturnType<typeof loadBatchMap>>;
+    let suspensionMap: Awaited<ReturnType<typeof loadSuspensionMap>>;
+    let lateExcusals: Awaited<ReturnType<typeof loadLateExcusals>>;
+    let prefectRows: any[] | null;
+    let dutyRows: any[] | null;
+    let records: any[];
+    let eventWindows: SpecialEventWindow[];
+    try {
+        const [batches, suspensions, excusals, prefectRes, dutyRes, recordRows, windows] =
+            await Promise.all([
+                readBatches(),
+                readSuspensions(),
+                loadLateExcusals(dateFilter || undefined),
+                supabase.from("prefects").select("id, pin, name, class, code, batch_id"),
+                supabase.from("gate_sheet").select("prefect_id, day_of_week"),
+                fetchAllRows((from, to) => {
+                    let query = supabase
+                        .from("attendance_records")
+                        .select("pin, name, timestamp, date, time, status, verify_mode, device_sn")
+                        .order("timestamp", { ascending: false })
+                        .range(from, to);
+                    if (dateFilter) query = query.eq("date", dateFilter);
+                    if (pinFilter) query = query.eq("pin", pinFilter);
+                    return query;
+                }),
+                readEventWindows(),
+            ]);
+        if (prefectRes.error) {
+            res.status(500).json({ error: prefectRes.error.message });
+            return;
+        }
+        if (dutyRes.error) {
+            res.status(500).json({ error: dutyRes.error.message });
+            return;
+        }
+        batchMap = batches;
+        suspensionMap = suspensions;
+        lateExcusals = excusals;
+        prefectRows = prefectRes.data;
+        dutyRows = dutyRes.data;
+        records = recordRows;
+        eventWindows = windows;
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
         return;
     }
 
@@ -1437,52 +1518,11 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
     );
 
     // Gate assignments keyed by "dayOfWeek:prefectId"
-    const { data: dutyRows, error: dutyErr } = await supabase
-        .from("gate_sheet")
-        .select("prefect_id, day_of_week");
-
-    if (dutyErr) {
-        res.status(500).json({ error: dutyErr.message });
-        return;
-    }
-
     const gateDutyKeys = new Set(
         (dutyRows || []).map(
             (r: any) => `${r.day_of_week}:${r.prefect_id}`
         )
     );
-
-    let records: any[];
-    try {
-        records = await fetchAllRows((from, to) => {
-            let query = supabase
-                .from("attendance_records")
-                .select("*")
-                .order("timestamp", { ascending: false })
-                .range(from, to);
-
-            if (dateFilter) {
-                query = query.eq("date", dateFilter);
-            }
-
-            if (pinFilter) {
-                query = query.eq("pin", pinFilter);
-            }
-
-            return query;
-        });
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
-        return;
-    }
-
-    let eventWindows: SpecialEventWindow[] = [];
-    try {
-        eventWindows = await loadSpecialEventWindows();
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
-        return;
-    }
 
     // Filter to house prefects only; event-window punches belong on
     // /events, not the daily live log.
@@ -1493,6 +1533,8 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
     // Enrich with user names from the in-memory cache
     res.json({
         count: prefectRecords.length,
+        // Lets the dashboard draw the donut without a second prefects request.
+        prefectCount: (prefectRows || []).length,
         events: prefectRecords.map((row: any) => {
             const user = users.get(row.pin);
             const prefect = prefectByPin.get(row.pin)!;
@@ -1507,12 +1549,14 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
             const lateExcused = rawLate && lateExcusals.has(`${prefect.id}:${row.date}`);
             return {
                 pin: row.pin,
-                name: row.name || user?.Name || null,
+                name: row.name || prefect.name || user?.Name || null,
+                class: prefect.class || null,
+                code: prefect.code || null,
                 timestamp: row.timestamp,
                 status: row.status,
                 verifyMode: row.verify_mode,
                 verifyMethod: getVerificationMethod(row.verify_mode),
-                workCode: row.work_code || null,
+                workCode: null,
                 deviceSN: row.device_sn,
                 late: rawLate && !lateExcused,
                 lateExcused,
@@ -1526,12 +1570,63 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
 });
 
 /**
+ * One row per attendance day, counted in Postgres.
+ * Returns null when the function has not been created yet.
+ */
+async function loadAttendanceDatesFromSql(): Promise<
+    | { dates: { date: string; prefectCount: number; totalRecords: number; hasGate: boolean }[] }
+    | { error: string }
+    | null
+> {
+    const { data, error } = await supabase.rpc("attendance_day_summaries");
+    if (error) {
+        const message = error.message || "";
+        if (
+            isMissingRelation(message) ||
+            /attendance_day_summaries|could not find the function/i.test(message)
+        ) {
+            console.warn(
+                "attendance_day_summaries() is not installed; scanning attendance_records instead. Run migrations/faster-reads.sql."
+            );
+            return null;
+        }
+        return { error: message };
+    }
+
+    return {
+        dates: (data || []).map((row: any) => ({
+            date: row.date,
+            prefectCount: Number(row.prefect_count) || 0,
+            totalRecords: Number(row.total_records) || 0,
+            hasGate: !!row.has_gate,
+        })),
+    };
+}
+
+/**
  * GET /api/attendance/dates
  *
  * Returns distinct dates that have at least one prefect attendance record.
  * A prefect is any user whose PIN matches a row in the prefects table.
  */
 app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
+    // One grouped query when the migration is installed. The scan
+    // below stays so an unmigrated database still answers.
+    try {
+        const summarized = await loadAttendanceDatesFromSql();
+        if (summarized && "error" in summarized) {
+            res.status(500).json({ error: summarized.error });
+            return;
+        }
+        if (summarized) {
+            res.json(summarized);
+            return;
+        }
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
+        return;
+    }
+
     // Fetch all prefect pins
     const { data: prefectRows, error: prefectErr } = await supabase
         .from("prefects")
@@ -1671,68 +1766,111 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         return;
     }
 
-    const batchMap = await loadBatchMap();
-    const suspensionMap = await loadSuspensionMap();
-    const lateExcusals = await loadLateExcusals(date);
-
-    const { data: batchRows } = await supabase
-        .from("batches")
-        .select("id, name, morning_signin_time, extended")
-        .order("name", { ascending: true });
-
-    // Fetch all prefects (gate list shows every prefect, sorted by name)
-    const { data: prefectRows, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("*")
-        .order("name", { ascending: true });
-
-    if (prefectErr) {
-        res.status(500).json({ error: prefectErr.message });
-        return;
-    }
-
-    const prefects = prefectRows || [];
-    const prefectByPin = new Map(prefects.map((p: any) => [p.pin, p]));
-
     // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
-    // only stores Mon–Fri (1–5). Loaded before slots so morning late
-    // can use the batch / gate-duty vs 07:00 cutoff.
+    // only stores Mon–Fri (1–5).
     const dayOfWeek = dayOfWeekForDate(date);
 
+    let batchMap: Awaited<ReturnType<typeof loadBatchMap>>;
+    let suspensionMap: Awaited<ReturnType<typeof loadSuspensionMap>>;
+    let lateExcusals: Awaited<ReturnType<typeof loadLateExcusals>>;
+    let batchRows: any[] | null = [];
+    let prefects: any[] = [];
+    let rows: any[] = [];
+    let eventWindows: SpecialEventWindow[] = [];
+    let gateList: any[] = [];
+    let slotList: any[] = [];
+    let leaveOverlay: LeaveExcuseOverlay;
     const gateAssignmentByPrefect = new Map<number, string>();
-    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
-        const { data: dutyRows, error: dutyErr } = await supabase
-            .from("gate_sheet")
-            .select("prefect_id, assignment")
-            .eq("day_of_week", dayOfWeek);
 
-        if (dutyErr) {
-            res.status(500).json({ error: dutyErr.message });
+    try {
+        const [
+            batches,
+            suspensions,
+            excusals,
+            batchRes,
+            prefectRes,
+            dutyRes,
+            recordRows,
+            gateRes,
+            slotRes,
+            windows,
+            overlay,
+        ] = await Promise.all([
+            readBatches(),
+            readSuspensions(),
+            loadLateExcusals(date),
+            supabase
+                .from("batches")
+                .select("id, name, morning_signin_time, extended")
+                .order("name", { ascending: true }),
+            supabase
+                .from("prefects")
+                .select("id, pin, name, class, code, registered, batch_id")
+                .order("name", { ascending: true }),
+            dayOfWeek >= 1 && dayOfWeek <= 5
+                ? supabase
+                    .from("gate_sheet")
+                    .select("prefect_id, assignment")
+                    .eq("day_of_week", dayOfWeek)
+                : Promise.resolve({ data: [], error: null }),
+            fetchAllRows((from, to) =>
+                supabase
+                    .from("attendance_records")
+                    .select("pin, name, timestamp, time")
+                    .eq("date", date)
+                    .order("time", { ascending: true })
+                    .range(from, to)
+            ),
+            supabase
+                .from("gate_attendance")
+                .select("prefect_id, status, saved")
+                .eq("date", date),
+            supabase
+                .from("slot_attendance")
+                .select("prefect_id, slot, status, saved")
+                .eq("date", date),
+            readEventWindows(),
+            loadLeaveExcuseOverlay(date),
+        ]);
+
+        if (prefectRes.error) {
+            res.status(500).json({ error: prefectRes.error.message });
             return;
         }
+        if (dutyRes.error) {
+            res.status(500).json({ error: dutyRes.error.message });
+            return;
+        }
+        if (gateRes.error) {
+            res.status(500).json({ error: gateRes.error.message });
+            return;
+        }
+        if (slotRes.error) {
+            console.error(
+                "slot_attendance query failed (is the migration applied?):",
+                slotRes.error.message
+            );
+        }
 
-        for (const row of dutyRows || []) {
+        batchMap = batches;
+        suspensionMap = suspensions;
+        lateExcusals = excusals;
+        batchRows = batchRes.data;
+        prefects = prefectRes.data || [];
+        rows = recordRows;
+        eventWindows = windows;
+        gateList = gateRes.data || [];
+        slotList = slotRes.error ? [] : slotRes.data || [];
+        leaveOverlay = overlay;
+        for (const row of dutyRes.data || []) {
             gateAssignmentByPrefect.set(row.prefect_id, row.assignment);
         }
-    }
-
-    // Fetch all records for this date (ascending so the earliest scan wins
-    // per slot). Must page — a flooded day can exceed the 1000-row cap and
-    // otherwise drop later 11:15 / 1:30 punches.
-    let rows: any[];
-    try {
-        rows = await fetchAllRows((from, to) =>
-            supabase
-                .from("attendance_records")
-                .select("*")
-                .eq("date", date)
-                .order("time", { ascending: true })
-                .range(from, to)
-        );
     } catch (err: any) {
         res.status(500).json({ error: err.message || String(err) });
         return;
     }
+
+    const prefectByPin = new Map(prefects.map((p: any) => [p.pin, p]));
 
     const slots: Record<SignInSlot, any[]> = { morning: [], second: [], third: [] };
     const seen: Record<SignInSlot, Set<string>> = {
@@ -1740,14 +1878,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         second: new Set(),
         third: new Set(),
     };
-
-    let eventWindows: SpecialEventWindow[] = [];
-    try {
-        eventWindows = await loadSpecialEventWindows();
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
-        return;
-    }
 
     for (const row of rows) {
         const prefect: any = prefectByPin.get(row.pin);
@@ -1782,18 +1912,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         });
     }
 
-    // Saved gate-attendance rows for this date
-    const { data: gateRows, error: gateErr } = await supabase
-        .from("gate_attendance")
-        .select("*")
-        .eq("date", date);
-
-    if (gateErr) {
-        res.status(500).json({ error: gateErr.message });
-        return;
-    }
-
-    const gateList = gateRows || [];
     const gateByPrefect = new Map(gateList.map((g: any) => [g.prefect_id, g]));
     const gateSaved = gateList.length > 0 && gateList.every((g: any) => g.saved);
 
@@ -1831,23 +1949,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         signedIn: signedInPins.has(p.pin),
     }));
 
-    // Present/Absent for 11:15 (second) and 1:30 (third) sessions.
-    // Soft-fail if slot_attendance isn't migrated yet: still return the
-    // morning-prefect roster so the tabs aren't blank; save will error
-    // until the table exists.
-    const { data: slotRows, error: slotAttErr } = await supabase
-        .from("slot_attendance")
-        .select("*")
-        .eq("date", date);
-
-    if (slotAttErr) {
-        console.error(
-            "slot_attendance query failed (is the migration applied?):",
-            slotAttErr.message
-        );
-    }
-
-    const slotList = slotAttErr ? [] : slotRows || [];
     const morningPins = new Set(
         slots.morning.map((e: any) => String(e.pin))
     );
@@ -1882,7 +1983,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         return { saved, entries };
     };
 
-    const leaveOverlay = await loadLeaveExcuseOverlay(date);
     const leaveExcuseLists = formatLeaveExcuseLists(leaveOverlay);
 
     res.json({
