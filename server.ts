@@ -6257,11 +6257,13 @@ async function fetchAllRows<T = any>(
  * Send an SMS (short message / notice) to the ZKTeco device screen.
  * The device will pick it up on its next poll of /iclock/getrequest.
  *
- * Body: { message: string, pin?: string, minutes?: number }
+ * Body: { message: string, pin?: string, pins?: string[], minutes?: number }
  *   - message: The text notice to store on the device.
- *   - pin: Optional user PIN. If provided, the SMS is private and shown
- *          to that user only (TAG=254 + USER_SMS assignment). If omitted
- *          or empty, the SMS is public/broadcast to all users (TAG=253).
+ *   - pin / pins: Optional recipient PIN(s). When any are provided the SMS
+ *          is private (TAG=254) and one USER_SMS assignment is queued per
+ *          PIN. Private notices appear on the LCD after that user verifies
+ *          (fingerprint / card / ID). When omitted, the SMS is public
+ *          (TAG=253) and appears on the idle screen.
  *   - minutes: How long the notice stays effective (PUSH SDK "MIN" field).
  *              Defaults to 240 (4 hours).
  *
@@ -6275,7 +6277,17 @@ app.post("/api/sms", (req: Request, res: Response) => {
         .replace(/[\t\r\n\u0000-\u001f\u007f]/g, " ")
         .replace(/\s+/g, " ")
         .trim();
-    const pin = req.body?.pin ? String(req.body.pin).trim() : null;
+
+    const pinSet = new Set<string>();
+    const addPin = (value: unknown) => {
+        const pin = String(value ?? "").trim();
+        if (pin) pinSet.add(pin);
+    };
+    if (Array.isArray(req.body?.pins)) {
+        for (const value of req.body.pins) addPin(value);
+    }
+    if (req.body?.pin != null) addPin(req.body.pin);
+    const pins = Array.from(pinSet);
 
     if (!message) {
         res.status(400).json({ error: "Message is required" });
@@ -6307,14 +6319,14 @@ app.post("/api/sms", (req: Request, res: Response) => {
      *   MIN:       How long (minutes) the message is effective/displayed.
      *   StartTime: Message start time, YYYY-MM-DD HH:MM:SS.
      *
-     * A private SMS must ALSO be assigned to a user with (Section 7.11.2):
+     * A private SMS must ALSO be assigned to each recipient with (Section 7.11.2):
      *
      *   UPDATE USER_SMS PIN=<pin>\tUID=<uid>
      */
 
     smsIdCounter++;
     const uid = String(smsIdCounter);
-    const tag = pin ? "254" : "253";
+    const tag = pins.length > 0 ? "254" : "253";
 
     const startTime = getSriLankanTimeString();
 
@@ -6333,7 +6345,7 @@ app.post("/api/sms", (req: Request, res: Response) => {
         `DATA UPDATE SMS MSG=${message}\tTAG=${tag}\tUID=${uid}\tMIN=${minutes}\tStartTime=${startTime}`,
     ];
 
-    if (pin) {
+    for (const pin of pins) {
         commands.push(`DATA UPDATE USER_SMS PIN=${pin}\tUID=${uid}`);
     }
 
@@ -6341,9 +6353,18 @@ app.post("/api/sms", (req: Request, res: Response) => {
         queueCommand(deviceSN, cmd);
     }
 
+    const target =
+        pins.length === 0
+            ? "all"
+            : pins.length === 1
+              ? pins[0]
+              : pins;
+
     console.log(`\nSMS queued for device ${deviceSN}:`);
     console.log(`  Message : ${message}`);
-    console.log(`  Target  : ${pin ? `PIN ${pin}` : "All users"}`);
+    console.log(
+        `  Target  : ${pins.length === 0 ? "All users" : `PIN(s) ${pins.join(", ")}`}`
+    );
     console.log(`  Minutes : ${minutes}`);
     console.log(`  Commands:`);
     for (const cmd of commands) console.log(`    ${cmd}`);
@@ -6352,8 +6373,12 @@ app.post("/api/sms", (req: Request, res: Response) => {
         success: true,
         message: `SMS queued for device ${deviceSN}`,
         deviceSN,
-        target: pin || "all",
+        target,
+        pins,
         uid,
+        minutes,
+        audience: pins.length === 0 ? "public" : "private",
+        notice: message,
     });
 });
 
