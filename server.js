@@ -114,8 +114,10 @@ app.use((req, _res, next) => {
 const users = /* @__PURE__ */ new Map();
 const devices = /* @__PURE__ */ new Map();
 const commandQueues = /* @__PURE__ */ new Map();
+const pendingCommandById = /* @__PURE__ */ new Map();
 const PENDING_DEVICE_DELETES_KEY = "pending_device_deletes";
 const pendingDeviceDeletes = /* @__PURE__ */ new Set();
+const SMS_UID_SETTINGS_KEY = "adms_sms_uid_counter";
 let commandIdCounter = 0;
 let smsIdCounter = 0;
 const deviceCommandResults = [];
@@ -123,28 +125,6 @@ const attendanceLog = [];
 const deviceAttlogStamps = /* @__PURE__ */ new Map();
 const DEVICE_TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/;
 const SUPABASE_PAGE_SIZE = 1e3;
-function memoRead(ttlMs, load) {
-  let value;
-  let freshUntil = 0;
-  let inflight = null;
-  return () => {
-    if (value !== void 0 && Date.now() < freshUntil) {
-      return Promise.resolve(value);
-    }
-    if (!inflight) {
-      inflight = load().then((next) => {
-        value = next;
-        freshUntil = Date.now() + ttlMs;
-        inflight = null;
-        return next;
-      }).catch((err) => {
-        inflight = null;
-        throw err;
-      });
-    }
-    return inflight;
-  };
-}
 async function nextPin() {
   const SKIP_PINS = /* @__PURE__ */ new Set([2]);
   const { data, error } = await supabase.from("prefects").select("pin");
@@ -408,8 +388,6 @@ async function handleAttendance(req, res, deviceSN) {
   }
   const lines = body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   let processed = 0;
-  const pendingPunches = [];
-  const seenPunch = /* @__PURE__ */ new Set();
   for (const line of lines) {
     const fields = line.split("	");
     if (fields.length < 2) {
@@ -444,11 +422,19 @@ async function handleAttendance(req, res, deviceSN) {
     console.log("Verify    :", getVerificationMethod(verifyMode));
     console.log("Work Code :", workCode || "(none)");
     attendanceLog.push(event);
-    const punchKey = `${pin}|${timestamp}`;
-    if (!seenPunch.has(punchKey)) {
-      seenPunch.add(punchKey);
-      pendingPunches.push({
+    const user = users.get(pin);
+    let name = user?.Name || null;
+    if (!name) {
+      const { data: prefectRow } = await supabase.from("prefects").select("name").eq("pin", pin).single();
+      name = prefectRow?.name || null;
+    }
+    const { data: existing } = await supabase.from("attendance_records").select("id").eq("pin", pin).eq("timestamp", timestamp).eq("device_sn", deviceSN).maybeSingle();
+    if (existing) {
+      console.log("Duplicate punch ignored:", pin, timestamp);
+    } else {
+      const { error: insertError } = await supabase.from("attendance_records").insert({
         pin,
+        name,
         timestamp,
         date: datePart,
         time: timePart,
@@ -456,8 +442,15 @@ async function handleAttendance(req, res, deviceSN) {
         verify_mode: verifyMode,
         device_sn: deviceSN
       });
+      if (insertError) {
+        const code = insertError.code;
+        if (code === "23505" || /duplicate|unique/i.test(insertError.message)) {
+          console.log("Duplicate punch ignored:", pin, timestamp);
+        } else {
+          console.error("Failed to insert attendance record:", insertError.message);
+        }
+      }
     }
-    const user = users.get(pin);
     if (user) {
       console.log("\nUSER INFORMATION");
       console.log("----------------------------------------");
@@ -475,30 +468,6 @@ async function handleAttendance(req, res, deviceSN) {
       );
     }
     console.log("\n========================================\n");
-  }
-  if (pendingPunches.length > 0) {
-    const missingNames = [
-      ...new Set(
-        pendingPunches.map((row) => row.pin).filter((pin) => !users.get(pin)?.Name)
-      )
-    ];
-    const nameByPin = /* @__PURE__ */ new Map();
-    if (missingNames.length > 0) {
-      const { data: nameRows } = await supabase.from("prefects").select("pin, name").in("pin", missingNames);
-      for (const row of nameRows || []) {
-        if (row.name) nameByPin.set(row.pin, row.name);
-      }
-    }
-    const { error: insertError } = await supabase.from("attendance_records").upsert(
-      pendingPunches.map((row) => ({
-        ...row,
-        name: users.get(row.pin)?.Name || nameByPin.get(row.pin) || null
-      })),
-      { onConflict: "pin,timestamp,device_sn", ignoreDuplicates: true }
-    );
-    if (insertError) {
-      console.error("Failed to insert attendance records:", insertError.message);
-    }
   }
   if (uploadStamp) {
     await setAttlogStamp(deviceSN, uploadStamp);
@@ -630,10 +599,19 @@ function queueCommand(deviceSN, command) {
     queue = [];
     commandQueues.set(deviceSN, queue);
   }
-  queue.push(command);
+  commandIdCounter += 1;
+  const id = commandIdCounter;
+  queue.push({ id, command });
+  pendingCommandById.set(id, {
+    deviceSN,
+    command,
+    queuedAt: (/* @__PURE__ */ new Date()).toISOString()
+  });
   console.log("\nCommand queued:");
   console.log("Device :", deviceSN);
+  console.log("ID     :", id);
   console.log("Command:", command);
+  return id;
 }
 async function persistPendingDeviceDeletes() {
   const value = JSON.stringify([...pendingDeviceDeletes]);
@@ -673,7 +651,7 @@ async function loadPendingDeviceDeletes() {
 function enqueueDeviceUserDelete(deviceSN, pin) {
   const cmd = `DATA DELETE USERINFO PIN=${pin}`;
   const queue = commandQueues.get(deviceSN) || [];
-  if (queue.includes(cmd)) return;
+  if (queue.some((entry) => entry.command === cmd)) return;
   queueCommand(deviceSN, cmd);
 }
 function removeUserFromDevice(pin) {
@@ -721,10 +699,9 @@ app.get("/iclock/getrequest", (req, res) => {
     res.send("OK");
     return;
   }
-  const command = queue.shift();
-  markDeviceDeleteSent(command);
-  commandIdCounter++;
-  const response = `C:${commandIdCounter}:${command}
+  const entry = queue.shift();
+  markDeviceDeleteSent(entry.command);
+  const response = `C:${entry.id}:${entry.command}
 `;
   console.log("Sending command:");
   console.log(response);
@@ -749,10 +726,13 @@ app.post("/iclock/devicecmd", (req, res) => {
     const id = params.get("ID") || "";
     const returnCode = params.get("Return") ?? "";
     const cmd = params.get("CMD") || "";
+    const pending = id ? pendingCommandById.get(Number(id)) : void 0;
+    if (pending) pendingCommandById.delete(Number(id));
     deviceCommandResults.unshift({
       deviceSN: sn,
       id,
       command: cmd,
+      queuedCommand: pending?.command,
       returnCode,
       cmd,
       // Full body so multi-line payloads (e.g. SHELL output or the
@@ -761,6 +741,9 @@ app.post("/iclock/devicecmd", (req, res) => {
       at: (/* @__PURE__ */ new Date()).toISOString()
     });
     if (deviceCommandResults.length > 50) deviceCommandResults.pop();
+    console.log(
+      `  Result ID=${id} Return=${returnCode} CMD=${cmd}` + (pending ? ` \u2190 ${pending.command}` : "")
+    );
   }
   res.type("text/plain");
   res.send("OK");
@@ -768,68 +751,58 @@ app.post("/iclock/devicecmd", (req, res) => {
 app.get("/api/debug/device-results", (_req, res) => {
   res.json({ count: deviceCommandResults.length, results: deviceCommandResults });
 });
-const readBatches = memoRead(12e3, loadBatchMap);
-const readSuspensions = memoRead(12e3, loadSuspensionMap);
-const readEventWindows = memoRead(12e3, loadSpecialEventWindows);
 app.get("/api/attendance", async (req, res) => {
   const dateFilter = String(req.query.date || "");
   const pinFilter = String(req.query.pin || "");
-  let batchMap;
-  let suspensionMap;
-  let lateExcusals;
-  let prefectRows;
-  let dutyRows;
-  let records;
-  let eventWindows;
-  try {
-    const [batches, suspensions, excusals, prefectRes, dutyRes, recordRows, windows] = await Promise.all([
-      readBatches(),
-      readSuspensions(),
-      loadLateExcusals(dateFilter || void 0),
-      supabase.from("prefects").select("id, pin, name, class, code, batch_id"),
-      supabase.from("gate_sheet").select("prefect_id, day_of_week"),
-      fetchAllRows((from, to) => {
-        let query = supabase.from("attendance_records").select("pin, name, timestamp, date, time, status, verify_mode, device_sn").order("timestamp", { ascending: false }).range(from, to);
-        if (dateFilter) query = query.eq("date", dateFilter);
-        if (pinFilter) query = query.eq("pin", pinFilter);
-        return query;
-      }),
-      readEventWindows()
-    ]);
-    if (prefectRes.error) {
-      res.status(500).json({ error: prefectRes.error.message });
-      return;
-    }
-    if (dutyRes.error) {
-      res.status(500).json({ error: dutyRes.error.message });
-      return;
-    }
-    batchMap = batches;
-    suspensionMap = suspensions;
-    lateExcusals = excusals;
-    prefectRows = prefectRes.data;
-    dutyRows = dutyRes.data;
-    records = recordRows;
-    eventWindows = windows;
-  } catch (err) {
-    res.status(500).json({ error: err.message || String(err) });
+  const batchMap = await loadBatchMap();
+  const suspensionMap = await loadSuspensionMap();
+  const lateExcusals = await loadLateExcusals(dateFilter || void 0);
+  const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("id, pin, batch_id");
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
     return;
   }
   const prefectByPin = new Map(
     (prefectRows || []).map((r) => [r.pin, r])
   );
+  const { data: dutyRows, error: dutyErr } = await supabase.from("gate_sheet").select("prefect_id, day_of_week");
+  if (dutyErr) {
+    res.status(500).json({ error: dutyErr.message });
+    return;
+  }
   const gateDutyKeys = new Set(
     (dutyRows || []).map(
       (r) => `${r.day_of_week}:${r.prefect_id}`
     )
   );
+  let records;
+  try {
+    records = await fetchAllRows((from, to) => {
+      let query = supabase.from("attendance_records").select("*").order("timestamp", { ascending: false }).range(from, to);
+      if (dateFilter) {
+        query = query.eq("date", dateFilter);
+      }
+      if (pinFilter) {
+        query = query.eq("pin", pinFilter);
+      }
+      return query;
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
+  let eventWindows = [];
+  try {
+    eventWindows = await loadSpecialEventWindows();
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
   const prefectRecords = records.filter(
     (row) => prefectByPin.has(row.pin) && !isSpecialEventPunch(row.timestamp, eventWindows)
   );
   res.json({
     count: prefectRecords.length,
-    // Lets the dashboard draw the donut without a second prefects request.
-    prefectCount: (prefectRows || []).length,
     events: prefectRecords.map((row) => {
       const user = users.get(row.pin);
       const prefect = prefectByPin.get(row.pin);
@@ -844,14 +817,12 @@ app.get("/api/attendance", async (req, res) => {
       const lateExcused = rawLate && lateExcusals.has(`${prefect.id}:${row.date}`);
       return {
         pin: row.pin,
-        name: row.name || prefect.name || user?.Name || null,
-        class: prefect.class || null,
-        code: prefect.code || null,
+        name: row.name || user?.Name || null,
         timestamp: row.timestamp,
         status: row.status,
         verifyMode: row.verify_mode,
         verifyMethod: getVerificationMethod(row.verify_mode),
-        workCode: null,
+        workCode: row.work_code || null,
         deviceSN: row.device_sn,
         late: rawLate && !lateExcused,
         lateExcused,
@@ -861,42 +832,7 @@ app.get("/api/attendance", async (req, res) => {
     })
   });
 });
-async function loadAttendanceDatesFromSql() {
-  const { data, error } = await supabase.rpc("attendance_day_summaries");
-  if (error) {
-    const message = error.message || "";
-    if (isMissingRelation(message) || /attendance_day_summaries|could not find the function/i.test(message)) {
-      console.warn(
-        "attendance_day_summaries() is not installed; scanning attendance_records instead. Run migrations/faster-reads.sql."
-      );
-      return null;
-    }
-    return { error: message };
-  }
-  return {
-    dates: (data || []).map((row) => ({
-      date: row.date,
-      prefectCount: Number(row.prefect_count) || 0,
-      totalRecords: Number(row.total_records) || 0,
-      hasGate: !!row.has_gate
-    }))
-  };
-}
 app.get("/api/attendance/dates", async (_req, res) => {
-  try {
-    const summarized = await loadAttendanceDatesFromSql();
-    if (summarized && "error" in summarized) {
-      res.status(500).json({ error: summarized.error });
-      return;
-    }
-    if (summarized) {
-      res.json(summarized);
-      return;
-    }
-  } catch (err) {
-    res.status(500).json({ error: err.message || String(err) });
-    return;
-  }
   const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("pin");
   if (prefectErr) {
     res.status(500).json({ error: prefectErr.message });
@@ -981,88 +917,51 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     res.status(400).json({ error: "Invalid date format. Use YYYY-MM-DD." });
     return;
   }
+  const batchMap = await loadBatchMap();
+  const suspensionMap = await loadSuspensionMap();
+  const lateExcusals = await loadLateExcusals(date);
+  const { data: batchRows } = await supabase.from("batches").select("id, name, morning_signin_time, extended").order("name", { ascending: true });
+  const { data: prefectRows, error: prefectErr } = await supabase.from("prefects").select("*").order("name", { ascending: true });
+  if (prefectErr) {
+    res.status(500).json({ error: prefectErr.message });
+    return;
+  }
+  const prefects = prefectRows || [];
+  const prefectByPin = new Map(prefects.map((p) => [p.pin, p]));
   const dayOfWeek = dayOfWeekForDate(date);
-  let batchMap;
-  let suspensionMap;
-  let lateExcusals;
-  let batchRows = [];
-  let prefects = [];
-  let rows = [];
-  let eventWindows = [];
-  let gateList = [];
-  let slotList = [];
-  let leaveOverlay;
   const gateAssignmentByPrefect = /* @__PURE__ */ new Map();
-  try {
-    const [
-      batches,
-      suspensions,
-      excusals,
-      batchRes,
-      prefectRes,
-      dutyRes,
-      recordRows,
-      gateRes,
-      slotRes,
-      windows,
-      overlay
-    ] = await Promise.all([
-      readBatches(),
-      readSuspensions(),
-      loadLateExcusals(date),
-      supabase.from("batches").select("id, name, morning_signin_time, extended").order("name", { ascending: true }),
-      supabase.from("prefects").select("id, pin, name, class, code, registered, batch_id").order("name", { ascending: true }),
-      dayOfWeek >= 1 && dayOfWeek <= 5 ? supabase.from("gate_sheet").select("prefect_id, assignment").eq("day_of_week", dayOfWeek) : Promise.resolve({ data: [], error: null }),
-      fetchAllRows(
-        (from, to) => supabase.from("attendance_records").select("pin, name, timestamp, time").eq("date", date).order("time", { ascending: true }).range(from, to)
-      ),
-      supabase.from("gate_attendance").select("prefect_id, status, saved").eq("date", date),
-      supabase.from("slot_attendance").select("prefect_id, slot, status, saved").eq("date", date),
-      readEventWindows(),
-      loadLeaveExcuseOverlay(date)
-    ]);
-    if (prefectRes.error) {
-      res.status(500).json({ error: prefectRes.error.message });
+  if (dayOfWeek >= 1 && dayOfWeek <= 5) {
+    const { data: dutyRows, error: dutyErr } = await supabase.from("gate_sheet").select("prefect_id, assignment").eq("day_of_week", dayOfWeek);
+    if (dutyErr) {
+      res.status(500).json({ error: dutyErr.message });
       return;
     }
-    if (dutyRes.error) {
-      res.status(500).json({ error: dutyRes.error.message });
-      return;
-    }
-    if (gateRes.error) {
-      res.status(500).json({ error: gateRes.error.message });
-      return;
-    }
-    if (slotRes.error) {
-      console.error(
-        "slot_attendance query failed (is the migration applied?):",
-        slotRes.error.message
-      );
-    }
-    batchMap = batches;
-    suspensionMap = suspensions;
-    lateExcusals = excusals;
-    batchRows = batchRes.data;
-    prefects = prefectRes.data || [];
-    rows = recordRows;
-    eventWindows = windows;
-    gateList = gateRes.data || [];
-    slotList = slotRes.error ? [] : slotRes.data || [];
-    leaveOverlay = overlay;
-    for (const row of dutyRes.data || []) {
+    for (const row of dutyRows || []) {
       gateAssignmentByPrefect.set(row.prefect_id, row.assignment);
     }
+  }
+  let rows;
+  try {
+    rows = await fetchAllRows(
+      (from, to) => supabase.from("attendance_records").select("*").eq("date", date).order("time", { ascending: true }).range(from, to)
+    );
   } catch (err) {
     res.status(500).json({ error: err.message || String(err) });
     return;
   }
-  const prefectByPin = new Map(prefects.map((p) => [p.pin, p]));
   const slots = { morning: [], second: [], third: [] };
   const seen = {
     morning: /* @__PURE__ */ new Set(),
     second: /* @__PURE__ */ new Set(),
     third: /* @__PURE__ */ new Set()
   };
+  let eventWindows = [];
+  try {
+    eventWindows = await loadSpecialEventWindows();
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+    return;
+  }
   for (const row of rows) {
     const prefect = prefectByPin.get(row.pin);
     if (!prefect) continue;
@@ -1090,6 +989,12 @@ app.get("/api/attendance/date/:date", async (req, res) => {
       deadline: slot === "morning" ? morningLateThreshold(hasGateAssignment, batch, suspended) : null
     });
   }
+  const { data: gateRows, error: gateErr } = await supabase.from("gate_attendance").select("*").eq("date", date);
+  if (gateErr) {
+    res.status(500).json({ error: gateErr.message });
+    return;
+  }
+  const gateList = gateRows || [];
   const gateByPrefect = new Map(gateList.map((g) => [g.prefect_id, g]));
   const gateSaved = gateList.length > 0 && gateList.every((g) => g.saved);
   const morningLateByPin = /* @__PURE__ */ new Map();
@@ -1119,6 +1024,14 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     // True when the prefect has at least one fingerprint scan today.
     signedIn: signedInPins.has(p.pin)
   }));
+  const { data: slotRows, error: slotAttErr } = await supabase.from("slot_attendance").select("*").eq("date", date);
+  if (slotAttErr) {
+    console.error(
+      "slot_attendance query failed (is the migration applied?):",
+      slotAttErr.message
+    );
+  }
+  const slotList = slotAttErr ? [] : slotRows || [];
   const morningPins = new Set(
     slots.morning.map((e) => String(e.pin))
   );
@@ -1149,6 +1062,7 @@ app.get("/api/attendance/date/:date", async (req, res) => {
     });
     return { saved, entries };
   };
+  const leaveOverlay = await loadLeaveExcuseOverlay(date);
   const leaveExcuseLists = formatLeaveExcuseLists(leaveOverlay);
   res.json({
     date,
@@ -3906,11 +3820,59 @@ app.post("/api/debug/command", (req, res) => {
   queueCommand(deviceSN, command);
   res.json({ success: true, deviceSN, command });
 });
-function getSriLankanTimeString() {
-  const now = /* @__PURE__ */ new Date();
-  const slMs = now.getTime() + 5.5 * 36e5;
+function getSriLankanTimeString(offsetMs = 0) {
+  const slMs = Date.now() + 5.5 * 36e5 + offsetMs;
   const slDate = new Date(slMs);
   return slDate.toISOString().replace("T", " ").substring(0, 19);
+}
+async function loadSmsIdCounter() {
+  const { data, error } = await supabase.from("settings").select("value").eq("key", SMS_UID_SETTINGS_KEY).maybeSingle();
+  if (error) {
+    console.error("Failed to load SMS UID counter:", error.message);
+    return;
+  }
+  const parsed = Number(data?.value);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    smsIdCounter = Math.floor(parsed);
+    console.log(`Loaded SMS UID counter: ${smsIdCounter}`);
+  }
+}
+async function nextSmsUid() {
+  smsIdCounter += 1;
+  const uid = smsIdCounter;
+  const { error } = await supabase.from("settings").upsert({
+    key: SMS_UID_SETTINGS_KEY,
+    value: String(uid),
+    updated_at: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  if (error) {
+    console.error("Failed to persist SMS UID counter:", error.message);
+  }
+  return uid;
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+async function waitForCommandAcks(commandIds, timeoutMs) {
+  const remaining = new Set(commandIds.map(String));
+  const found = [];
+  const deadline = Date.now() + timeoutMs;
+  while (remaining.size > 0 && Date.now() < deadline) {
+    for (const result of deviceCommandResults) {
+      if (!remaining.has(result.id)) continue;
+      remaining.delete(result.id);
+      found.push({
+        id: result.id,
+        returnCode: result.returnCode,
+        queuedCommand: result.queuedCommand,
+        deviceSN: result.deviceSN,
+        at: result.at
+      });
+    }
+    if (remaining.size === 0) break;
+    await sleep(400);
+  }
+  return found;
 }
 function resolveAttendanceTimestamp(deviceTimestamp) {
   const raw = String(deviceTimestamp || "").trim();
@@ -3995,8 +3957,8 @@ async function fetchAllRows(runPage) {
   }
   return all;
 }
-app.post("/api/sms", (req, res) => {
-  const message = String(req.body?.message || "").replace(/[\t\r\n\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+app.post("/api/sms", async (req, res) => {
+  const message = String(req.body?.message || "").replace(/[\t\r\n\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 320);
   const pinSet = /* @__PURE__ */ new Set();
   const addPin = (value) => {
     const pin = String(value ?? "").trim();
@@ -4011,16 +3973,16 @@ app.post("/api/sms", (req, res) => {
     res.status(400).json({ error: "Message is required" });
     return;
   }
-  const deviceList = Array.from(devices.values());
+  const requestedSN = req.body?.deviceSN ? String(req.body.deviceSN).trim() : "";
+  const deviceList = Array.from(devices.values()).filter(
+    (d) => requestedSN ? d.serialNumber === requestedSN : true
+  );
   if (deviceList.length === 0) {
-    res.status(503).json({ error: "No ZKTeco device is connected" });
+    res.status(503).json({
+      error: requestedSN ? `Device ${requestedSN} is not connected` : "No ZKTeco device is connected"
+    });
     return;
   }
-  const deviceSN = deviceList[0].serialNumber;
-  smsIdCounter++;
-  const uid = String(smsIdCounter);
-  const tag = pins.length > 0 ? "254" : "253";
-  const startTime = getSriLankanTimeString();
   let minutes = 240;
   if (req.body?.minutes !== void 0 && req.body?.minutes !== null) {
     const parsed = Number(req.body.minutes);
@@ -4030,35 +3992,101 @@ app.post("/api/sms", (req, res) => {
     }
     minutes = Math.floor(parsed);
   }
+  const START_SKEW_MINUTES = 15;
+  const startTime = getSriLankanTimeString(-START_SKEW_MINUTES * 60 * 1e3);
+  const deviceMinutes = Math.min(1440, minutes + START_SKEW_MINUTES);
+  const uidNumber = await nextSmsUid();
+  const uid = String(uidNumber);
+  const tag = pins.length > 0 ? "254" : "253";
+  const audience = pins.length === 0 ? "public" : "private";
   const commands = [
-    `DATA UPDATE SMS MSG=${message}	TAG=${tag}	UID=${uid}	MIN=${minutes}	StartTime=${startTime}`
+    `DATA UPDATE SMS MSG=${message}	TAG=${tag}	UID=${uid}	MIN=${deviceMinutes}	StartTime=${startTime}`
   ];
   for (const pin of pins) {
     commands.push(`DATA UPDATE USER_SMS PIN=${pin}	UID=${uid}`);
   }
-  for (const cmd of commands) {
-    queueCommand(deviceSN, cmd);
+  const commandIds = [];
+  const deviceSNs = [];
+  for (const device of deviceList) {
+    deviceSNs.push(device.serialNumber);
+    for (const cmd of commands) {
+      commandIds.push(queueCommand(device.serialNumber, cmd));
+    }
   }
   const target = pins.length === 0 ? "all" : pins.length === 1 ? pins[0] : pins;
   console.log(`
-SMS queued for device ${deviceSN}:`);
+SMS queued:`);
   console.log(`  Message : ${message}`);
   console.log(
-    `  Target  : ${pins.length === 0 ? "All users" : `PIN(s) ${pins.join(", ")}`}`
+    `  Target  : ${pins.length === 0 ? "All users (public)" : `PIN(s) ${pins.join(", ")}`}`
   );
-  console.log(`  Minutes : ${minutes}`);
-  console.log(`  Commands:`);
-  for (const cmd of commands) console.log(`    ${cmd}`);
+  console.log(`  Devices : ${deviceSNs.join(", ")}`);
+  console.log(`  UID     : ${uid}`);
+  console.log(`  Minutes : ${minutes} (device MIN=${deviceMinutes}, StartTime=${startTime})`);
+  console.log(`  Cmd IDs : ${commandIds.join(", ")}`);
+  const waitRequested = req.body?.wait !== false && req.body?.wait !== 0;
+  const waitMs = Math.min(
+    6e4,
+    Math.max(12e3, 8e3 + commands.length * 1e4)
+  );
+  let acks = [];
+  let delivered = false;
+  let delivery = "queued";
+  if (waitRequested) {
+    acks = await waitForCommandAcks(commandIds, waitMs);
+    const accepted = acks.filter((a) => a.returnCode === "0");
+    const rejected = acks.filter((a) => a.returnCode !== "" && a.returnCode !== "0");
+    if (rejected.length > 0) {
+      delivery = "rejected";
+    } else if (accepted.length >= commandIds.length) {
+      delivery = "accepted";
+      delivered = true;
+    } else if (accepted.length > 0) {
+      delivery = "accepted";
+      delivered = true;
+    } else {
+      delivery = "timeout";
+    }
+  }
+  const primarySN = deviceSNs[0];
+  if (delivery === "rejected") {
+    res.status(502).json({
+      success: false,
+      error: "Device rejected the notice command",
+      message: "Device rejected the notice command",
+      deviceSN: primarySN,
+      devices: deviceSNs,
+      target,
+      pins,
+      uid,
+      minutes,
+      startTime,
+      audience,
+      notice: message,
+      delivery,
+      delivered: false,
+      commandIds,
+      acks
+    });
+    return;
+  }
+  const summary = delivery === "accepted" ? audience === "public" ? `Notice accepted by device ${primarySN}. Look for the SMS icon on the idle screen (press M/OK to read).` : `Notice accepted by device ${primarySN}. It will appear after the selected prefect verifies.` : delivery === "timeout" ? `Notice queued for ${primarySN}, but the device has not acknowledged yet. It should apply on the next poll.` : `Notice queued for device ${primarySN}`;
   res.json({
     success: true,
-    message: `SMS queued for device ${deviceSN}`,
-    deviceSN,
+    message: summary,
+    deviceSN: primarySN,
+    devices: deviceSNs,
     target,
     pins,
     uid,
     minutes,
-    audience: pins.length === 0 ? "public" : "private",
-    notice: message
+    startTime,
+    audience,
+    notice: message,
+    delivery,
+    delivered,
+    commandIds,
+    acks
   });
 });
 app.get("/api/devices", (_req, res) => {
@@ -4125,4 +4153,5 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log(`Listening on: 0.0.0.0:${PORT}`);
   console.log("");
   void loadPendingDeviceDeletes();
+  void loadSmsIdCounter();
 });

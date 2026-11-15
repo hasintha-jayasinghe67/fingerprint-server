@@ -186,10 +186,23 @@ const devices = new Map<string, {
     ip?: string;
 }>();
 
+/** One ADMS command waiting for the device's next /iclock/getrequest poll. */
+type QueuedCommand = {
+    id: number;
+    command: string;
+};
+
 /**
  * Commands waiting to be sent to devices.
+ * IDs are assigned at queue time so /iclock/devicecmd results can be correlated.
  */
-const commandQueues = new Map<string, string[]>();
+const commandQueues = new Map<string, QueuedCommand[]>();
+
+/** Commands already handed to a device but not yet acknowledged via /iclock/devicecmd. */
+const pendingCommandById = new Map<
+    number,
+    { deviceSN: string; command: string; queuedAt: string }
+>();
 
 /**
  * PINs that must be deleted from the ZKTeco device.
@@ -198,6 +211,8 @@ const commandQueues = new Map<string, string[]>();
  */
 const PENDING_DEVICE_DELETES_KEY = "pending_device_deletes";
 const pendingDeviceDeletes = new Set<string>();
+
+const SMS_UID_SETTINGS_KEY = "adms_sms_uid_counter";
 
 /**
  * Auto-incrementing command ID counter.
@@ -208,6 +223,7 @@ let commandIdCounter = 0;
 /**
  * Auto-incrementing short-message (SMS) ID.
  * The ZKTeco PUSH SDK uses UID as the *message* ID, not a user ID.
+ * Persisted so restarts do not reuse IDs the device still holds.
  */
 let smsIdCounter = 0;
 
@@ -220,6 +236,8 @@ const deviceCommandResults: {
     deviceSN: string;
     id: string;
     command: string;
+    /** Original queued command text when known (e.g. DATA UPDATE SMS …). */
+    queuedCommand?: string;
     returnCode: string;
     cmd: string;
     body?: string;
@@ -1165,10 +1183,7 @@ function getVerificationMethod(mode: string): string {
 // Device command queue
 // ---------------------------------------------------------
 
-function queueCommand(
-    deviceSN: string,
-    command: string
-) {
+function queueCommand(deviceSN: string, command: string): number {
     let queue = commandQueues.get(deviceSN);
 
     if (!queue) {
@@ -1176,11 +1191,21 @@ function queueCommand(
         commandQueues.set(deviceSN, queue);
     }
 
-    queue.push(command);
+    commandIdCounter += 1;
+    const id = commandIdCounter;
+    queue.push({ id, command });
+    pendingCommandById.set(id, {
+        deviceSN,
+        command,
+        queuedAt: new Date().toISOString(),
+    });
 
     console.log("\nCommand queued:");
     console.log("Device :", deviceSN);
+    console.log("ID     :", id);
     console.log("Command:", command);
+
+    return id;
 }
 
 async function persistPendingDeviceDeletes() {
@@ -1230,7 +1255,7 @@ async function loadPendingDeviceDeletes() {
 function enqueueDeviceUserDelete(deviceSN: string, pin: string) {
     const cmd = `DATA DELETE USERINFO PIN=${pin}`;
     const queue = commandQueues.get(deviceSN) || [];
-    if (queue.includes(cmd)) return;
+    if (queue.some((entry) => entry.command === cmd)) return;
     queueCommand(deviceSN, cmd);
 }
 
@@ -1316,15 +1341,13 @@ app.get("/iclock/getrequest", (req: Request, res: Response) => {
      *
      * C:<command ID>:<command>
      *
-     * Command IDs must be simple integers.
+     * Command IDs must be simple integers (assigned at queue time).
      */
 
-    const command = queue.shift()!;
-    markDeviceDeleteSent(command);
+    const entry = queue.shift()!;
+    markDeviceDeleteSent(entry.command);
 
-    commandIdCounter++;
-
-    const response = `C:${commandIdCounter}:${command}\n`;
+    const response = `C:${entry.id}:${entry.command}\n`;
 
     console.log("Sending command:");
     console.log(response);
@@ -1366,11 +1389,14 @@ app.post("/iclock/devicecmd", (req: Request, res: Response) => {
         const id = params.get("ID") || "";
         const returnCode = params.get("Return") ?? "";
         const cmd = params.get("CMD") || "";
+        const pending = id ? pendingCommandById.get(Number(id)) : undefined;
+        if (pending) pendingCommandById.delete(Number(id));
 
         deviceCommandResults.unshift({
             deviceSN: sn,
             id,
             command: cmd,
+            queuedCommand: pending?.command,
             returnCode,
             cmd: cmd,
             // Full body so multi-line payloads (e.g. SHELL output or the
@@ -1380,6 +1406,11 @@ app.post("/iclock/devicecmd", (req: Request, res: Response) => {
         });
         // Keep only the most recent results.
         if (deviceCommandResults.length > 50) deviceCommandResults.pop();
+
+        console.log(
+            `  Result ID=${id} Return=${returnCode} CMD=${cmd}` +
+                (pending ? ` ← ${pending.command}` : "")
+        );
     }
 
     res.type("text/plain");
@@ -6112,11 +6143,96 @@ app.post("/api/debug/command", (req: Request, res: Response) => {
  * milliseconds, then add the +5:30 offset to obtain Sri Lankan local time.
  * This is correct regardless of the timezone the server process runs in.
  */
-function getSriLankanTimeString(): string {
-    const now = new Date();
-    const slMs = now.getTime() + 5.5 * 3600000;
+/**
+ * Sri Lankan wall-clock "YYYY-MM-DD HH:MM:SS".
+ * @param offsetMs Shift relative to now (negative = past). Used for SMS
+ * StartTime so a slightly-slow device clock still treats the notice as active.
+ */
+function getSriLankanTimeString(offsetMs = 0): string {
+    const slMs = Date.now() + 5.5 * 3600000 + offsetMs;
     const slDate = new Date(slMs);
     return slDate.toISOString().replace("T", " ").substring(0, 19);
+}
+
+async function loadSmsIdCounter() {
+    const { data, error } = await supabase
+        .from("settings")
+        .select("value")
+        .eq("key", SMS_UID_SETTINGS_KEY)
+        .maybeSingle();
+
+    if (error) {
+        console.error("Failed to load SMS UID counter:", error.message);
+        return;
+    }
+    const parsed = Number(data?.value);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+        smsIdCounter = Math.floor(parsed);
+        console.log(`Loaded SMS UID counter: ${smsIdCounter}`);
+    }
+}
+
+async function nextSmsUid(): Promise<number> {
+    smsIdCounter += 1;
+    const uid = smsIdCounter;
+    const { error } = await supabase.from("settings").upsert({
+        key: SMS_UID_SETTINGS_KEY,
+        value: String(uid),
+        updated_at: new Date().toISOString(),
+    });
+    if (error) {
+        console.error("Failed to persist SMS UID counter:", error.message);
+    }
+    return uid;
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Wait until the device ACKs the given command IDs via /iclock/devicecmd,
+ * or until timeout. The K40 Pro polls about every Delay seconds (handshake).
+ */
+async function waitForCommandAcks(
+    commandIds: number[],
+    timeoutMs: number
+): Promise<
+    {
+        id: string;
+        returnCode: string;
+        queuedCommand?: string;
+        deviceSN: string;
+        at: string;
+    }[]
+> {
+    const remaining = new Set(commandIds.map(String));
+    const found: {
+        id: string;
+        returnCode: string;
+        queuedCommand?: string;
+        deviceSN: string;
+        at: string;
+    }[] = [];
+    const deadline = Date.now() + timeoutMs;
+
+    while (remaining.size > 0 && Date.now() < deadline) {
+        for (const result of deviceCommandResults) {
+            if (!remaining.has(result.id)) continue;
+            remaining.delete(result.id);
+            found.push({
+                id: result.id,
+                returnCode: result.returnCode,
+                queuedCommand: result.queuedCommand,
+                deviceSN: result.deviceSN,
+                at: result.at,
+            });
+        }
+        if (remaining.size === 0) break;
+        await sleep(400);
+    }
+
+    return found;
 }
 
 /**
@@ -6254,29 +6370,35 @@ async function fetchAllRows<T = any>(
 /**
  * POST /api/sms
  *
- * Send an SMS (short message / notice) to the ZKTeco device screen.
- * The device will pick it up on its next poll of /iclock/getrequest.
+ * Push a short message / notice onto the ZKTeco device via ADMS.
  *
- * Body: { message: string, pin?: string, pins?: string[], minutes?: number }
- *   - message: The text notice to store on the device.
- *   - pin / pins: Optional recipient PIN(s). When any are provided the SMS
- *          is private (TAG=254) and one USER_SMS assignment is queued per
- *          PIN. Private notices appear on the LCD after that user verifies
- *          (fingerprint / card / ID). When omitted, the SMS is public
- *          (TAG=253) and appears on the idle screen.
- *   - minutes: How long the notice stays effective (PUSH SDK "MIN" field).
- *              Defaults to 240 (4 hours).
+ * Body: {
+ *   message: string,
+ *   pin?: string,
+ *   pins?: string[],
+ *   minutes?: number,   // validity window, 1–1440, default 240
+ *   wait?: boolean,     // wait for device ACK (default true)
+ *   deviceSN?: string   // optional; default = all connected devices
+ * }
  *
- * StartTime is Sri Lankan wall-clock "now". The device timezone is set
- * via TimeZone=330 in the ADMS handshake so its clock matches.
+ * Public (no pins, TAG=253): icon on the idle screen; press M/OK to read.
+ * Private (pins, TAG=254): shown ~30s after that user verifies.
+ *
+ * Delivery fixes vs the old fire-and-forget path:
+ *   - persistent SMS UID (no reuse after restart)
+ *   - StartTime skewed into the recent past so a slow device clock still
+ *     treats the notice as active
+ *   - commands queued to every connected device (or a chosen SN)
+ *   - optional wait for Return=0 from /iclock/devicecmd
  */
-app.post("/api/sms", (req: Request, res: Response) => {
+app.post("/api/sms", async (req: Request, res: Response) => {
     const message = String(req.body?.message || "")
         // A single-line, tab-delimited command: strip anything that would
         // break the frame (tabs, newlines, other control chars).
         .replace(/[\t\r\n\u0000-\u001f\u007f]/g, " ")
         .replace(/\s+/g, " ")
-        .trim();
+        .trim()
+        .slice(0, 320);
 
     const pinSet = new Set<string>();
     const addPin = (value: unknown) => {
@@ -6294,43 +6416,31 @@ app.post("/api/sms", (req: Request, res: Response) => {
         return;
     }
 
-    const deviceList = Array.from(devices.values());
+    const requestedSN = req.body?.deviceSN
+        ? String(req.body.deviceSN).trim()
+        : "";
+    const deviceList = Array.from(devices.values()).filter((d) =>
+        requestedSN ? d.serialNumber === requestedSN : true
+    );
 
     if (deviceList.length === 0) {
-        res.status(503).json({ error: "No ZKTeco device is connected" });
+        res.status(503).json({
+            error: requestedSN
+                ? `Device ${requestedSN} is not connected`
+                : "No ZKTeco device is connected",
+        });
         return;
     }
 
-    const deviceSN = deviceList[0].serialNumber;
-
     /**
-     * ZKTeco PUSH SDK v3.2.0 – Data Sync commands (Section 7.1):
+     * ZKTeco PUSH SDK – short messages (Section 7.11.1 / 7.11.2):
      *
-     *   DATA <SUBCMD>
+     *   DATA UPDATE SMS MSG=…\tTAG=…\tUID=…\tMIN=…\tStartTime=…
+     *   DATA UPDATE USER_SMS PIN=…\tUID=…   (private only)
      *
-     * where <SUBCMD> for short messages (Section 7.11.1) is:
-     *
-     *   UPDATE SMS MSG=<message>\tTAG=<tag>\tUID=<uid>\tMIN=<min>\tStartTime=<datetime>
-     *
-     * Parameters (Section 7.11.1):
-     *   TAG:       253 = public SMS (all enrolled users), 254 = private SMS.
-     *   UID:       The short message's own ID (used to reference/delete it).
-     *              Not a user PIN.
-     *   MIN:       How long (minutes) the message is effective/displayed.
-     *   StartTime: Message start time, YYYY-MM-DD HH:MM:SS.
-     *
-     * A private SMS must ALSO be assigned to each recipient with (Section 7.11.2):
-     *
-     *   UPDATE USER_SMS PIN=<pin>\tUID=<uid>
+     * TAG 253 = public, 254 = private. UID is the message id, not a user PIN.
      */
 
-    smsIdCounter++;
-    const uid = String(smsIdCounter);
-    const tag = pins.length > 0 ? "254" : "253";
-
-    const startTime = getSriLankanTimeString();
-
-    // Optional: how long the notice stays effective (PUSH SDK "MIN" field).
     let minutes = 240;
     if (req.body?.minutes !== undefined && req.body?.minutes !== null) {
         const parsed = Number(req.body.minutes);
@@ -6341,44 +6451,124 @@ app.post("/api/sms", (req: Request, res: Response) => {
         minutes = Math.floor(parsed);
     }
 
-    const commands: string[] = [
-        `DATA UPDATE SMS MSG=${message}\tTAG=${tag}\tUID=${uid}\tMIN=${minutes}\tStartTime=${startTime}`,
-    ];
+    // Device clocks can lag the server. Start a few minutes in the past and
+    // extend MIN so the validity window still covers "now" on the panel.
+    const START_SKEW_MINUTES = 15;
+    const startTime = getSriLankanTimeString(-START_SKEW_MINUTES * 60 * 1000);
+    const deviceMinutes = Math.min(1440, minutes + START_SKEW_MINUTES);
 
+    const uidNumber = await nextSmsUid();
+    const uid = String(uidNumber);
+    const tag = pins.length > 0 ? "254" : "253";
+    const audience = pins.length === 0 ? "public" : "private";
+
+    const commands: string[] = [
+        `DATA UPDATE SMS MSG=${message}\tTAG=${tag}\tUID=${uid}\tMIN=${deviceMinutes}\tStartTime=${startTime}`,
+    ];
     for (const pin of pins) {
         commands.push(`DATA UPDATE USER_SMS PIN=${pin}\tUID=${uid}`);
     }
 
-    for (const cmd of commands) {
-        queueCommand(deviceSN, cmd);
+    const commandIds: number[] = [];
+    const deviceSNs: string[] = [];
+    for (const device of deviceList) {
+        deviceSNs.push(device.serialNumber);
+        for (const cmd of commands) {
+            commandIds.push(queueCommand(device.serialNumber, cmd));
+        }
     }
 
     const target =
-        pins.length === 0
-            ? "all"
-            : pins.length === 1
-              ? pins[0]
-              : pins;
+        pins.length === 0 ? "all" : pins.length === 1 ? pins[0] : pins;
 
-    console.log(`\nSMS queued for device ${deviceSN}:`);
+    console.log(`\nSMS queued:`);
     console.log(`  Message : ${message}`);
     console.log(
-        `  Target  : ${pins.length === 0 ? "All users" : `PIN(s) ${pins.join(", ")}`}`
+        `  Target  : ${pins.length === 0 ? "All users (public)" : `PIN(s) ${pins.join(", ")}`}`
     );
-    console.log(`  Minutes : ${minutes}`);
-    console.log(`  Commands:`);
-    for (const cmd of commands) console.log(`    ${cmd}`);
+    console.log(`  Devices : ${deviceSNs.join(", ")}`);
+    console.log(`  UID     : ${uid}`);
+    console.log(`  Minutes : ${minutes} (device MIN=${deviceMinutes}, StartTime=${startTime})`);
+    console.log(`  Cmd IDs : ${commandIds.join(", ")}`);
+
+    const waitRequested = req.body?.wait !== false && req.body?.wait !== 0;
+    // Handshake Delay=10s; leave room for SMS + a few USER_SMS polls.
+    const waitMs = Math.min(
+        60_000,
+        Math.max(12_000, 8_000 + commands.length * 10_000)
+    );
+
+    let acks: Awaited<ReturnType<typeof waitForCommandAcks>> = [];
+    let delivered = false;
+    let delivery: "queued" | "accepted" | "rejected" | "timeout" = "queued";
+
+    if (waitRequested) {
+        acks = await waitForCommandAcks(commandIds, waitMs);
+        const accepted = acks.filter((a) => a.returnCode === "0");
+        const rejected = acks.filter((a) => a.returnCode !== "" && a.returnCode !== "0");
+        if (rejected.length > 0) {
+            delivery = "rejected";
+        } else if (accepted.length >= commandIds.length) {
+            delivery = "accepted";
+            delivered = true;
+        } else if (accepted.length > 0) {
+            // Partial (e.g. SMS stored, USER_SMS still pending) — treat as ok.
+            delivery = "accepted";
+            delivered = true;
+        } else {
+            delivery = "timeout";
+        }
+    }
+
+    const primarySN = deviceSNs[0];
+
+    if (delivery === "rejected") {
+        res.status(502).json({
+            success: false,
+            error: "Device rejected the notice command",
+            message: "Device rejected the notice command",
+            deviceSN: primarySN,
+            devices: deviceSNs,
+            target,
+            pins,
+            uid,
+            minutes,
+            startTime,
+            audience,
+            notice: message,
+            delivery,
+            delivered: false,
+            commandIds,
+            acks,
+        });
+        return;
+    }
+
+    const summary =
+        delivery === "accepted"
+            ? audience === "public"
+                ? `Notice accepted by device ${primarySN}. Look for the SMS icon on the idle screen (press M/OK to read).`
+                : `Notice accepted by device ${primarySN}. It will appear after the selected prefect verifies.`
+            : delivery === "timeout"
+              ? `Notice queued for ${primarySN}, but the device has not acknowledged yet. It should apply on the next poll.`
+              : `Notice queued for device ${primarySN}`;
 
     res.json({
         success: true,
-        message: `SMS queued for device ${deviceSN}`,
-        deviceSN,
+        message: summary,
+        deviceSN: primarySN,
+        devices: deviceSNs,
         target,
         pins,
         uid,
         minutes,
-        audience: pins.length === 0 ? "public" : "private",
+        startTime,
+        audience,
         notice: message,
+        delivery,
+        delivered,
+        commandIds,
+        acks,
     });
 });
 
@@ -6491,4 +6681,5 @@ app.listen(PORT, "0.0.0.0", () => {
     console.log("");
 
     void loadPendingDeviceDeletes();
+    void loadSmsIdCounter();
 });
