@@ -60,10 +60,10 @@ const PORT = 8088;
 // ---------------------------------------------------------
 
 const supabaseUrl = process.env.SUPABASE_URL!;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
+const supabaseKey = process.env.SUPABASE_SECRET_KEY!;
 
 if (!supabaseUrl || !supabaseKey) {
-    console.error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY environment variables");
+    console.error("Missing SUPABASE_URL or SUPABASE_SECRET_KEY environment variables");
     process.exit(1);
 }
 
