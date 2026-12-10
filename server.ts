@@ -5478,19 +5478,46 @@ app.get("/api/prefects", async (_req: Request, res: Response) => {
  * POST /api/prefects
  *
  * Create a new house prefect.
- * Body: { name: string, class?: string, code?: string }
+ * Body: { name: string, class?: string, code?: string, pin?: string }
+ *
+ * `pin` is optional. When it is omitted or blank, the next incremental
+ * PIN is assigned. When it is set, that user ID is stored (digits only,
+ * leading zeros dropped) so it can match a user already on the K40.
  */
 app.post("/api/prefects", async (req: Request, res: Response) => {
     const name = String(req.body?.name || "").trim();
     const prefectClass = req.body?.class ? String(req.body.class).trim() : null;
     const code = req.body?.code ? String(req.body.code).trim() : null;
+    const requestedPin = String(req.body?.pin ?? "").trim();
 
     if (!name) {
         res.status(400).json({ error: "Name is required" });
         return;
     }
 
-    const pin = await nextPin();
+    let pin: string;
+    if (!requestedPin) {
+        pin = await nextPin();
+    } else if (!/^\d{1,9}$/.test(requestedPin) || Number(requestedPin) <= 0) {
+        res.status(400).json({ error: "PIN must be a positive number, up to 9 digits" });
+        return;
+    } else {
+        pin = String(Number(requestedPin));
+        const { data: taken, error: takenErr } = await supabase
+            .from("prefects")
+            .select("id")
+            .eq("pin", pin)
+            .maybeSingle();
+
+        if (takenErr) {
+            res.status(500).json({ error: takenErr.message });
+            return;
+        }
+        if (taken) {
+            res.status(409).json({ error: `PIN ${pin} is already assigned to another prefect` });
+            return;
+        }
+    }
 
     const { data, error } = await supabase
         .from("prefects")
@@ -5499,6 +5526,11 @@ app.post("/api/prefects", async (req: Request, res: Response) => {
         .single();
 
     if (error) {
+        const pgCode = (error as { code?: string }).code;
+        if (pgCode === "23505" || /prefects_pin_key|duplicate key/i.test(error.message)) {
+            res.status(409).json({ error: `PIN ${pin} is already assigned to another prefect` });
+            return;
+        }
         res.status(500).json({ error: error.message });
         return;
     }

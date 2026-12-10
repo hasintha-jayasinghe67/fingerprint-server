@@ -3467,13 +3467,36 @@ app.post("/api/prefects", async (req, res) => {
   const name = String(req.body?.name || "").trim();
   const prefectClass = req.body?.class ? String(req.body.class).trim() : null;
   const code = req.body?.code ? String(req.body.code).trim() : null;
+  const requestedPin = String(req.body?.pin ?? "").trim();
   if (!name) {
     res.status(400).json({ error: "Name is required" });
     return;
   }
-  const pin = await nextPin();
+  let pin;
+  if (!requestedPin) {
+    pin = await nextPin();
+  } else if (!/^\d{1,9}$/.test(requestedPin) || Number(requestedPin) <= 0) {
+    res.status(400).json({ error: "PIN must be a positive number, up to 9 digits" });
+    return;
+  } else {
+    pin = String(Number(requestedPin));
+    const { data: taken, error: takenErr } = await supabase.from("prefects").select("id").eq("pin", pin).maybeSingle();
+    if (takenErr) {
+      res.status(500).json({ error: takenErr.message });
+      return;
+    }
+    if (taken) {
+      res.status(409).json({ error: `PIN ${pin} is already assigned to another prefect` });
+      return;
+    }
+  }
   const { data, error } = await supabase.from("prefects").insert({ name, class: prefectClass, code, pin }).select().single();
   if (error) {
+    const pgCode = error.code;
+    if (pgCode === "23505" || /prefects_pin_key|duplicate key/i.test(error.message)) {
+      res.status(409).json({ error: `PIN ${pin} is already assigned to another prefect` });
+      return;
+    }
     res.status(500).json({ error: error.message });
     return;
   }
