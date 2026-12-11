@@ -5452,6 +5452,16 @@ app.delete("/api/tie-duties/:id", async (req: Request, res: Response) => {
     });
 });
 
+/** True only for an explicit yes. Anything else, including omission, is not enrolled. */
+function isEnrolledFlag(value: unknown): boolean {
+    if (value === true || value === 1) return true;
+    if (typeof value === "string") {
+        const normalized = value.trim().toLowerCase();
+        return normalized === "true" || normalized === "yes" || normalized === "1" || normalized === "enrolled";
+    }
+    return false;
+}
+
 /**
  * GET /api/prefects
  *
@@ -5478,17 +5488,21 @@ app.get("/api/prefects", async (_req: Request, res: Response) => {
  * POST /api/prefects
  *
  * Create a new house prefect.
- * Body: { name: string, class?: string, code?: string, pin?: string }
+ * Body: { name: string, class?: string, code?: string, pin?: string, enrolled?: boolean }
  *
  * `pin` is optional. When it is omitted or blank, the next incremental
  * PIN is assigned. When it is set, that user ID is stored (digits only,
  * leading zeros dropped) so it can match a user already on the K40.
+ *
+ * `enrolled` defaults to false. When it is true, `registered` is stored
+ * as true so the prefect is enrolled without waiting for the device.
  */
 app.post("/api/prefects", async (req: Request, res: Response) => {
     const name = String(req.body?.name || "").trim();
     const prefectClass = req.body?.class ? String(req.body.class).trim() : null;
     const code = req.body?.code ? String(req.body.code).trim() : null;
     const requestedPin = String(req.body?.pin ?? "").trim();
+    const enrolled = isEnrolledFlag(req.body?.enrolled);
 
     if (!name) {
         res.status(400).json({ error: "Name is required" });
@@ -5521,7 +5535,7 @@ app.post("/api/prefects", async (req: Request, res: Response) => {
 
     const { data, error } = await supabase
         .from("prefects")
-        .insert({ name, class: prefectClass, code, pin })
+        .insert({ name, class: prefectClass, code, pin, registered: enrolled })
         .select()
         .single();
 
@@ -5541,7 +5555,7 @@ app.post("/api/prefects", async (req: Request, res: Response) => {
         class: prefectClass,
         code,
         pin,
-        registered: false
+        registered: !!data.registered
     });
 });
 

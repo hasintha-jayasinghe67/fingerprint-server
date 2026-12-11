@@ -53,8 +53,9 @@
 -- -----------------------------------------------------------
 -- PIN maps 1:1 to the ZKTeco device user id (primary key of the
 -- prefect, so the prefect "id" is the fingerprint id on device).
--- registered is only set to true once the device CONFIRMS the
--- fingerprint template (OPERLOG FP event), never optimistically.
+-- registered is the enrolled flag (default false). The add-prefect
+-- form can set it when Enrolled is Yes. Device fingerprint
+-- confirmation (OPERLOG FP) also sets it; queuing enrollment does not.
 
 CREATE TABLE IF NOT EXISTS prefects (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
