@@ -122,6 +122,8 @@ let commandIdCounter = 0;
 let smsIdCounter = 0;
 const deviceCommandResults = [];
 const attendanceLog = [];
+const deviceUserUploads = [];
+const userExportInProgress = /* @__PURE__ */ new Set();
 const deviceAttlogStamps = /* @__PURE__ */ new Map();
 const DEVICE_TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/;
 const SUPABASE_PAGE_SIZE = 1e3;
@@ -425,7 +427,7 @@ async function handleAttendance(req, res, deviceSN) {
     const user = users.get(pin);
     let name = user?.Name || null;
     if (!name) {
-      const { data: prefectRow } = await supabase.from("prefects").select("name").eq("pin", pin).single();
+      const { data: prefectRow } = await supabase.from("prefects").select("name").eq("pin", pin).maybeSingle();
       name = prefectRow?.name || null;
     }
     const { data: existing } = await supabase.from("attendance_records").select("id").eq("pin", pin).eq("timestamp", timestamp).eq("device_sn", deviceSN).maybeSingle();
@@ -491,6 +493,10 @@ function handleUserInfo(req, res, deviceSN) {
       continue;
     }
     users.set(user.PIN, user);
+    deviceUserUploads.push({ deviceSN, at: Date.now(), user });
+    if (deviceUserUploads.length > 1e4) {
+      deviceUserUploads.splice(0, deviceUserUploads.length - 1e4);
+    }
     processed++;
     console.log("\nUser stored:");
     printUser(user);
@@ -4131,6 +4137,111 @@ app.get("/api/devices", (_req, res) => {
       ip: d.ip || null
     }))
   });
+});
+function escapeCsvField(value) {
+  return `"${String(value ?? "").replace(/"/g, '""')}"`;
+}
+app.get("/api/devices/export-users", async (req, res) => {
+  const requestedSN = String(req.query.deviceSN || "").trim();
+  const timeoutRaw = Number(req.query.timeoutMs);
+  const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? Math.min(Math.max(timeoutRaw, 5e3), 45e3) : 2e4;
+  const deviceList = Array.from(devices.values());
+  if (deviceList.length === 0) {
+    res.status(503).json({ error: "No device connected" });
+    return;
+  }
+  const device = requestedSN ? deviceList.find((d) => d.serialNumber === requestedSN) : deviceList[0];
+  if (!device) {
+    res.status(404).json({ error: `Device ${requestedSN} not found` });
+    return;
+  }
+  const deviceSN = device.serialNumber;
+  if (userExportInProgress.has(deviceSN)) {
+    res.status(409).json({
+      error: "A user export is already in progress for this device"
+    });
+    return;
+  }
+  userExportInProgress.add(deviceSN);
+  try {
+    const startIndex = deviceUserUploads.length;
+    const commandId = queueCommand(deviceSN, "DATA QUERY USERINFO");
+    const deadline = Date.now() + timeoutMs;
+    let ack = null;
+    let ackAt = 0;
+    let lastCount = -1;
+    let lastChangeAt = Date.now();
+    while (Date.now() < deadline) {
+      if (!ack) {
+        const result = deviceCommandResults.find(
+          (r) => r.id === String(commandId) && r.deviceSN === deviceSN
+        );
+        if (result) {
+          ack = result;
+          ackAt = Date.now();
+        }
+      }
+      const uploads2 = deviceUserUploads.slice(startIndex).filter((entry) => entry.deviceSN === deviceSN);
+      if (uploads2.length !== lastCount) {
+        lastCount = uploads2.length;
+        lastChangeAt = Date.now();
+      }
+      if (ack) {
+        if (ack.returnCode !== "0" && uploads2.length === 0 && Date.now() - ackAt >= 800) {
+          break;
+        }
+        if (uploads2.length > 0 && Date.now() - lastChangeAt >= 1500) {
+          break;
+        }
+        if (uploads2.length === 0 && Date.now() - ackAt >= 3e3) {
+          break;
+        }
+      } else if (uploads2.length > 0 && Date.now() - lastChangeAt >= 1500) {
+        break;
+      }
+      await sleep(200);
+    }
+    const uploads = deviceUserUploads.slice(startIndex).filter((entry) => entry.deviceSN === deviceSN);
+    if (ack && ack.returnCode !== "0" && uploads.length === 0) {
+      res.status(502).json({
+        error: `Device rejected the user query (Return=${ack.returnCode})`
+      });
+      return;
+    }
+    if (!ack && uploads.length === 0) {
+      res.status(504).json({
+        error: "The device did not respond to the user query in time"
+      });
+      return;
+    }
+    const byPin = /* @__PURE__ */ new Map();
+    for (const entry of uploads) {
+      const pin = String(entry.user.PIN || "").trim();
+      if (!pin) continue;
+      byPin.set(pin, entry.user);
+    }
+    const sorted = Array.from(byPin.values()).sort((a, b) => {
+      const na = Number(a.PIN);
+      const nb = Number(b.PIN);
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) {
+        return na - nb;
+      }
+      return String(a.PIN).localeCompare(String(b.PIN));
+    });
+    const csvLines = ["Name,User ID"];
+    for (const user of sorted) {
+      csvLines.push(
+        `${escapeCsvField(user.Name || "")},${escapeCsvField(user.PIN)}`
+      );
+    }
+    const date = getSriLankanTimeString().slice(0, 10);
+    const filename = `zkteco-k40-pro-users-${date}.csv`;
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.send("\uFEFF" + csvLines.join("\r\n") + "\r\n");
+  } finally {
+    userExportInProgress.delete(deviceSN);
+  }
 });
 app.post("/api/devices/clear-command-queue", (req, res) => {
   const sn = req.body?.deviceSN ? String(req.body.deviceSN).trim() : "";

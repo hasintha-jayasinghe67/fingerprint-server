@@ -250,6 +250,19 @@ const deviceCommandResults: {
 const attendanceLog: AttendanceEvent[] = [];
 
 /**
+ * USERINFO records pushed by devices after a DATA QUERY USERINFO command.
+ * Used to collect the device's full user list for CSV export.
+ */
+const deviceUserUploads: {
+    deviceSN: string;
+    at: number;
+    user: ZKUser;
+}[] = [];
+
+/** Devices with a user export waiting for device data. */
+const userExportInProgress = new Set<string>();
+
+/**
  * Last ATTLOGStamp acknowledged per device SN.
  * Persisted in `settings` so reconnects only push new punches.
  */
@@ -972,6 +985,11 @@ function handleUserInfo(
         }
 
         users.set(user.PIN, user);
+
+        deviceUserUploads.push({ deviceSN, at: Date.now(), user });
+        if (deviceUserUploads.length > 10000) {
+            deviceUserUploads.splice(0, deviceUserUploads.length - 10000);
+        }
 
         processed++;
 
@@ -6634,6 +6652,150 @@ app.get("/api/devices", (_req: Request, res: Response) => {
             ip: d.ip || null
         }))
     });
+});
+
+/**
+ * CSV field escaping: wrap in quotes and double any internal quotes.
+ */
+function escapeCsvField(value: string): string {
+    return `"${String(value ?? "").replace(/"/g, '""')}"`;
+}
+
+/**
+ * GET /api/devices/export-users
+ *
+ * Ask the ZKTeco device to push all saved users (DATA QUERY USERINFO) and
+ * return them as a CSV with only Name and User ID columns.
+ *
+ * Optional query params:
+ *   ?deviceSN=...   – target device serial number (default: first device)
+ *   ?timeoutMs=...  – how long to wait for the device (5000–45000, default 20000)
+ */
+app.get("/api/devices/export-users", async (req: Request, res: Response) => {
+    const requestedSN = String(req.query.deviceSN || "").trim();
+    const timeoutRaw = Number(req.query.timeoutMs);
+    const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0
+        ? Math.min(Math.max(timeoutRaw, 5_000), 45_000)
+        : 20_000;
+
+    const deviceList = Array.from(devices.values());
+    if (deviceList.length === 0) {
+        res.status(503).json({ error: "No device connected" });
+        return;
+    }
+
+    const device = requestedSN
+        ? deviceList.find((d) => d.serialNumber === requestedSN)
+        : deviceList[0];
+    if (!device) {
+        res.status(404).json({ error: `Device ${requestedSN} not found` });
+        return;
+    }
+    const deviceSN = device.serialNumber;
+
+    if (userExportInProgress.has(deviceSN)) {
+        res.status(409).json({
+            error: "A user export is already in progress for this device",
+        });
+        return;
+    }
+
+    userExportInProgress.add(deviceSN);
+    try {
+        const startIndex = deviceUserUploads.length;
+        const commandId = queueCommand(deviceSN, "DATA QUERY USERINFO");
+        const deadline = Date.now() + timeoutMs;
+        let ack: { returnCode: string } | null = null;
+        let ackAt = 0;
+        let lastCount = -1;
+        let lastChangeAt = Date.now();
+
+        while (Date.now() < deadline) {
+            if (!ack) {
+                const result = deviceCommandResults.find(
+                    (r) => r.id === String(commandId) && r.deviceSN === deviceSN
+                );
+                if (result) {
+                    ack = result;
+                    ackAt = Date.now();
+                }
+            }
+
+            const uploads = deviceUserUploads
+                .slice(startIndex)
+                .filter((entry) => entry.deviceSN === deviceSN);
+            if (uploads.length !== lastCount) {
+                lastCount = uploads.length;
+                lastChangeAt = Date.now();
+            }
+
+            if (ack) {
+                if (ack.returnCode !== "0" && uploads.length === 0 && Date.now() - ackAt >= 800) {
+                    break;
+                }
+                if (uploads.length > 0 && Date.now() - lastChangeAt >= 1500) {
+                    break;
+                }
+                if (uploads.length === 0 && Date.now() - ackAt >= 3000) {
+                    break;
+                }
+            } else if (uploads.length > 0 && Date.now() - lastChangeAt >= 1500) {
+                break;
+            }
+
+            await sleep(200);
+        }
+
+        const uploads = deviceUserUploads
+            .slice(startIndex)
+            .filter((entry) => entry.deviceSN === deviceSN);
+
+        if (ack && ack.returnCode !== "0" && uploads.length === 0) {
+            res.status(502).json({
+                error: `Device rejected the user query (Return=${ack.returnCode})`,
+            });
+            return;
+        }
+
+        if (!ack && uploads.length === 0) {
+            res.status(504).json({
+                error: "The device did not respond to the user query in time",
+            });
+            return;
+        }
+
+        const byPin = new Map<string, ZKUser>();
+        for (const entry of uploads) {
+            const pin = String(entry.user.PIN || "").trim();
+            if (!pin) continue;
+            byPin.set(pin, entry.user);
+        }
+
+        const sorted = Array.from(byPin.values()).sort((a, b) => {
+            const na = Number(a.PIN);
+            const nb = Number(b.PIN);
+            if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) {
+                return na - nb;
+            }
+            return String(a.PIN).localeCompare(String(b.PIN));
+        });
+
+        const csvLines = ["Name,User ID"];
+        for (const user of sorted) {
+            csvLines.push(
+                `${escapeCsvField(user.Name || "")},${escapeCsvField(user.PIN)}`
+            );
+        }
+
+        const date = getSriLankanTimeString().slice(0, 10);
+        const filename = `zkteco-k40-pro-users-${date}.csv`;
+
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        res.send("\uFEFF" + csvLines.join("\r\n") + "\r\n");
+    } finally {
+        userExportInProgress.delete(deviceSN);
+    }
 });
 
 /**
