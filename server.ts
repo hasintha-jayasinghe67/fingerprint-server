@@ -858,7 +858,7 @@ async function handleAttendance(
                 .from("prefects")
                 .select("name")
                 .eq("pin", pin)
-                .single();
+                .maybeSingle();
             name = prefectRow?.name || null;
         }
 

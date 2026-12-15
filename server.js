@@ -3452,6 +3452,14 @@ app.delete("/api/tie-duties/:id", async (req, res) => {
     prefectCount: existing.prefect_count
   });
 });
+function isEnrolledFlag(value) {
+  if (value === true || value === 1) return true;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "true" || normalized === "yes" || normalized === "1" || normalized === "enrolled";
+  }
+  return false;
+}
 app.get("/api/prefects", async (_req, res) => {
   const { data: rows, error } = await supabase.from("prefects").select("*").order("name", { ascending: true });
   if (error) {
@@ -3468,6 +3476,7 @@ app.post("/api/prefects", async (req, res) => {
   const prefectClass = req.body?.class ? String(req.body.class).trim() : null;
   const code = req.body?.code ? String(req.body.code).trim() : null;
   const requestedPin = String(req.body?.pin ?? "").trim();
+  const enrolled = isEnrolledFlag(req.body?.enrolled);
   if (!name) {
     res.status(400).json({ error: "Name is required" });
     return;
@@ -3490,7 +3499,7 @@ app.post("/api/prefects", async (req, res) => {
       return;
     }
   }
-  const { data, error } = await supabase.from("prefects").insert({ name, class: prefectClass, code, pin }).select().single();
+  const { data, error } = await supabase.from("prefects").insert({ name, class: prefectClass, code, pin, registered: enrolled }).select().single();
   if (error) {
     const pgCode = error.code;
     if (pgCode === "23505" || /prefects_pin_key|duplicate key/i.test(error.message)) {
@@ -3506,7 +3515,7 @@ app.post("/api/prefects", async (req, res) => {
     class: prefectClass,
     code,
     pin,
-    registered: false
+    registered: !!data.registered
   });
 });
 app.put("/api/prefects/:id", async (req, res) => {
