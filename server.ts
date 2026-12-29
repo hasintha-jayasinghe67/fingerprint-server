@@ -4,6 +4,26 @@ dotenv.config();
 import express, { Request, Response } from "express";
 import { randomInt } from "crypto";
 import { createClient } from "@supabase/supabase-js";
+import { cachedFetch, invalidatingFetch } from "./cache";
+import {
+    beginUserExport,
+    clearQueues,
+    countUploads,
+    endUserExport,
+    forgetDeviceUser,
+    getDeviceUser,
+    getUploads,
+    listDevices,
+    listDeviceUsers,
+    nextCommand,
+    queueCommands,
+    recentResults,
+    saveDeviceUsers,
+    saveResult,
+    touchDevice,
+    waitingCommands,
+    type DeviceUser,
+} from "./deviceStore";
 
 const SECRET_KEYS = new Set([
     "password",
@@ -67,7 +87,15 @@ if (!supabaseUrl || !supabaseKey) {
     process.exit(1);
 }
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+// Always reads live data. Use it for writes and for any read a write depends on.
+const supabase = createClient(supabaseUrl, supabaseKey, {
+    global: { fetch: invalidatingFetch },
+});
+
+// Reads through Redis (see cache.ts). Use it only to answer GET requests.
+const cachedDb: typeof supabase = createClient(supabaseUrl, supabaseKey, {
+    global: { fetch: cachedFetch },
+});
 
 // ---------------------------------------------------------
 // Middleware
@@ -157,116 +185,26 @@ interface AttendanceEvent {
 }
 
 // ---------------------------------------------------------
-// In-memory storage
+// Device state (the rest is in deviceStore.ts)
 // ---------------------------------------------------------
 
 /**
- * Users indexed by their PIN.
- *
- * Example:
- *
- * users.get("1001")
- *
- * {
- *     PIN: "1001",
- *     Name: "John Smith",
- *     Pri: "0",
- *     Card: "",
- *     ...
- * }
+ * PINs that must be deleted from the ZKTeco device, one settings row each.
+ * Kept in Supabase so a removed fingerprint is still deleted if the device is
+ * offline. The row goes once the DELETE USERINFO command is handed over.
  */
-const users = new Map<string, ZKUser>();
-
-/**
- * Devices that have contacted this server.
- */
-const devices = new Map<string, {
-    serialNumber: string;
-    lastSeen: Date;
-    ip?: string;
-}>();
-
-/** One ADMS command waiting for the device's next /iclock/getrequest poll. */
-type QueuedCommand = {
-    id: number;
-    command: string;
-};
-
-/**
- * Commands waiting to be sent to devices.
- * IDs are assigned at queue time so /iclock/devicecmd results can be correlated.
- */
-const commandQueues = new Map<string, QueuedCommand[]>();
-
-/** Commands already handed to a device but not yet acknowledged via /iclock/devicecmd. */
-const pendingCommandById = new Map<
-    number,
-    { deviceSN: string; command: string; queuedAt: string }
->();
-
-/**
- * PINs that must be deleted from the ZKTeco device.
- * Survives offline devices and server restarts via the settings table.
- * Cleared once the DELETE USERINFO command is handed to the device.
- */
-const PENDING_DEVICE_DELETES_KEY = "pending_device_deletes";
-const pendingDeviceDeletes = new Set<string>();
+const PENDING_DELETE_PREFIX = "pending_device_delete:";
+/** Older versions kept every PIN in this one row, as a JSON array. */
+const LEGACY_PENDING_DELETES_KEY = "pending_device_deletes";
+const PENDING_DELETE_CHECK_MS = 5 * 60_000;
+const pendingDeletesCheckedAt = new Map<string, number>();
 
 const SMS_UID_SETTINGS_KEY = "adms_sms_uid_counter";
-
-/**
- * Auto-incrementing command ID counter.
- * ZKTeco devices require simple integer IDs.
- */
-let commandIdCounter = 0;
-
-/**
- * Auto-incrementing short-message (SMS) ID.
- * The ZKTeco PUSH SDK uses UID as the *message* ID, not a user ID.
- * Persisted so restarts do not reuse IDs the device still holds.
- */
-let smsIdCounter = 0;
-
-/**
- * Results the devices reported back for queued commands
- * (POST /iclock/devicecmd). Kept so we can verify that a command
- * was actually accepted (Return=0) instead of silently dropped.
- */
-const deviceCommandResults: {
-    deviceSN: string;
-    id: string;
-    command: string;
-    /** Original queued command text when known (e.g. DATA UPDATE SMS …). */
-    queuedCommand?: string;
-    returnCode: string;
-    cmd: string;
-    body?: string;
-    at: string;
-}[] = [];
 
 /**
  * Attendance log entries for REST API consumption (in-memory cache).
  */
 const attendanceLog: AttendanceEvent[] = [];
-
-/**
- * USERINFO records pushed by devices after a DATA QUERY USERINFO command.
- * Used to collect the device's full user list for CSV export.
- */
-const deviceUserUploads: {
-    deviceSN: string;
-    at: number;
-    user: ZKUser;
-}[] = [];
-
-/** Devices with a user export waiting for device data. */
-const userExportInProgress = new Set<string>();
-
-/**
- * Last ATTLOGStamp acknowledged per device SN.
- * Persisted in `settings` so reconnects only push new punches.
- */
-const deviceAttlogStamps = new Map<string, string>();
 
 const DEVICE_TIMESTAMP_RE =
     /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/;
@@ -443,7 +381,7 @@ function isMorningScanLate(
 
 /** Load all batches keyed by id for late-cutoff lookups. */
 async function loadBatchMap(): Promise<Map<number, BatchLateInfo>> {
-    const { data, error } = await supabase
+    const { data, error } = await cachedDb
         .from("batches")
         .select("id, morning_signin_time, extended");
 
@@ -478,9 +416,9 @@ type SuspensionRange = { startDate: string; endDate: string | null };
  * Soft-fails to an empty map if prefect_suspensions isn't migrated yet, so
  * attendance pages keep working (nobody is treated as suspended).
  */
-async function loadSuspensionMap(): Promise<Map<number, SuspensionRange[]>> {
+async function loadSuspensionMap(db = supabase): Promise<Map<number, SuspensionRange[]>> {
     const map = new Map<number, SuspensionRange[]>();
-    const { data, error } = await supabase
+    const { data, error } = await db
         .from("prefect_suspensions")
         .select("prefect_id, start_date, end_date");
 
@@ -516,7 +454,7 @@ function isSuspendedOn(
  * late_excusals isn't migrated yet.
  */
 async function loadLateExcusals(date?: string): Promise<Set<string>> {
-    let query = supabase.from("late_excusals").select("prefect_id, date");
+    let query = cachedDb.from("late_excusals").select("prefect_id, date");
     if (date) query = query.eq("date", date);
 
     const { data, error } = await query;
@@ -588,15 +526,15 @@ async function setBatchMembers(
     return null;
 }
 
-async function fetchBatchWithMembers(batchId: number): Promise<any | null> {
-    const { data: batch, error } = await supabase
+async function fetchBatchWithMembers(batchId: number, db = supabase): Promise<any | null> {
+    const { data: batch, error } = await db
         .from("batches")
         .select("*")
         .eq("id", batchId)
         .maybeSingle();
     if (error || !batch) return null;
 
-    const { data: members } = await supabase
+    const { data: members } = await db
         .from("prefects")
         .select("id, name, class, code, pin, registered, batch_id, created_at")
         .eq("batch_id", batchId)
@@ -629,16 +567,6 @@ function serializeBatch(batch: any, members: any[] = []) {
  * "unknown" until the next reboot. The device polls /iclock/getrequest
  * every few seconds, so we also register it there.
  */
-function registerDevice(req: Request, sn: string) {
-    if (!sn) return;
-
-    devices.set(sn, {
-        serialNumber: sn,
-        lastSeen: new Date(),
-        ip: req.ip
-    });
-}
-
 app.all("/iclock/cdata", async (req: Request, res: Response) => {
     const sn = String(req.query.SN || "");
     const table = String(req.query.table || "");
@@ -652,7 +580,7 @@ app.all("/iclock/cdata", async (req: Request, res: Response) => {
     console.log("URL    :", req.originalUrl);
     console.log("IP     :", req.ip);
 
-    registerDevice(req, sn);
+    await touchDevice(sn, req.ip);
 
     // -----------------------------------------------------
     // Device time sync
@@ -710,6 +638,7 @@ app.all("/iclock/cdata", async (req: Request, res: Response) => {
          * device dump historical ATTLOG again.
          */
         const attlogStamp = await getAttlogStamp(sn);
+        await flushPendingDeviceDeletes(sn, true);
 
         res.type("text/plain");
 
@@ -750,7 +679,7 @@ Encrypt=None
     // -----------------------------------------------------
 
     if (table.toUpperCase() === "USERINFO") {
-        handleUserInfo(req, res, sn);
+        await handleUserInfo(req, res, sn);
         return;
     }
 
@@ -759,7 +688,7 @@ Encrypt=None
     // -----------------------------------------------------
 
     if (table.toUpperCase() === "OPERLOG") {
-        handleOperationLog(req, res, sn);
+        await handleOperationLog(req, res, sn);
         return;
     }
 
@@ -863,7 +792,7 @@ async function handleAttendance(
         // Persist to database
         // -------------------------------------------------
 
-        const user = users.get(pin);
+        const user = await getDeviceUser(pin);
         // Try: in-memory cache first, then prefects table, then null
         let name: string | null = user?.Name || null;
         if (!name) {
@@ -931,10 +860,7 @@ async function handleAttendance(
                 `Requesting USERINFO for PIN ${pin} from device...`
             );
 
-            queueCommand(
-                deviceSN,
-                `DATA QUERY USERINFO PIN=${pin}`
-            );
+            await queueCommands(deviceSN, [`DATA QUERY USERINFO PIN=${pin}`]);
         }
 
         console.log("\n========================================\n");
@@ -954,7 +880,7 @@ async function handleAttendance(
 // USERINFO handler
 // ---------------------------------------------------------
 
-function handleUserInfo(
+async function handleUserInfo(
     req: Request,
     res: Response,
     deviceSN: string
@@ -973,6 +899,7 @@ function handleUserInfo(
         .filter(Boolean);
 
     let processed = 0;
+    const received: ZKUser[] = [];
 
     for (const line of lines) {
 
@@ -984,18 +911,14 @@ function handleUserInfo(
             continue;
         }
 
-        users.set(user.PIN, user);
-
-        deviceUserUploads.push({ deviceSN, at: Date.now(), user });
-        if (deviceUserUploads.length > 10000) {
-            deviceUserUploads.splice(0, deviceUserUploads.length - 10000);
-        }
-
+        received.push(user);
         processed++;
 
         console.log("\nUser stored:");
         printUser(user);
     }
+
+    await saveDeviceUsers(received, deviceSN);
 
     res.type("text/plain");
     res.send(`OK: ${processed}`);
@@ -1069,7 +992,7 @@ async function handleOperationLog(
             const user = parseUserInfo(userData);
 
             if (user.PIN) {
-                users.set(user.PIN, user);
+                await saveDeviceUsers([user]);
 
                 console.log("\nUser updated from OPERLOG:");
 
@@ -1130,7 +1053,7 @@ async function handleOperationLog(
 // Print user information
 // ---------------------------------------------------------
 
-function printUser(user: ZKUser) {
+function printUser(user: DeviceUser) {
 
     console.log("PIN       :", user.PIN);
     console.log("Name      :", user.Name || "(none)");
@@ -1201,138 +1124,129 @@ function getVerificationMethod(mode: string): string {
 // Device command queue
 // ---------------------------------------------------------
 
-function queueCommand(deviceSN: string, command: string): number {
-    let queue = commandQueues.get(deviceSN);
-
-    if (!queue) {
-        queue = [];
-        commandQueues.set(deviceSN, queue);
-    }
-
-    commandIdCounter += 1;
-    const id = commandIdCounter;
-    queue.push({ id, command });
-    pendingCommandById.set(id, {
-        deviceSN,
-        command,
-        queuedAt: new Date().toISOString(),
-    });
-
-    console.log("\nCommand queued:");
-    console.log("Device :", deviceSN);
-    console.log("ID     :", id);
-    console.log("Command:", command);
-
-    return id;
-}
-
-async function persistPendingDeviceDeletes() {
-    const value = JSON.stringify([...pendingDeviceDeletes]);
-    const { error } = await supabase.from("settings").upsert({
-        key: PENDING_DEVICE_DELETES_KEY,
-        value,
-        updated_at: new Date().toISOString(),
-    });
-    if (error) {
-        console.error("Failed to persist pending device deletes:", error.message);
-    }
-}
-
-async function loadPendingDeviceDeletes() {
-    const { data, error } = await supabase
-        .from("settings")
-        .select("value")
-        .eq("key", PENDING_DEVICE_DELETES_KEY)
-        .maybeSingle();
-
-    if (error) {
-        console.error("Failed to load pending device deletes:", error.message);
-        return;
-    }
-
-    if (!data?.value) return;
-
-    try {
-        const pins = JSON.parse(data.value);
-        if (!Array.isArray(pins)) return;
-        for (const pin of pins) {
-            if (pin != null && String(pin).trim()) {
-                pendingDeviceDeletes.add(String(pin).trim());
-            }
-        }
-        if (pendingDeviceDeletes.size > 0) {
-            console.log(
-                `Loaded ${pendingDeviceDeletes.size} pending device user delete(s)`
-            );
-        }
-    } catch (err) {
-        console.error("Invalid pending_device_deletes value:", err);
-    }
-}
-
-function enqueueDeviceUserDelete(deviceSN: string, pin: string) {
+async function enqueueDeviceUserDelete(deviceSN: string, pin: string) {
     const cmd = `DATA DELETE USERINFO PIN=${pin}`;
-    const queue = commandQueues.get(deviceSN) || [];
-    if (queue.some((entry) => entry.command === cmd)) return;
-    queueCommand(deviceSN, cmd);
+    const waiting = await waitingCommands(deviceSN);
+    if (waiting.some((entry) => entry.command === cmd)) return;
+    await queueCommands(deviceSN, [cmd]);
 }
 
 /**
  * Remove a user (and fingerprint templates) from the ZKTeco device.
  * Always records the PIN as pending so the delete still happens if the
- * device is offline or the server restarts before the next poll.
+ * device is offline or the queue is lost before the next poll.
+ * Returns true if a known device has the command waiting.
  */
-function removeUserFromDevice(pin: string) {
+async function removeUserFromDevice(pin: string): Promise<boolean> {
     const normalized = String(pin).trim();
-    if (!normalized) return;
+    if (!normalized) return false;
 
-    pendingDeviceDeletes.add(normalized);
-    void persistPendingDeviceDeletes();
+    const { error } = await supabase.from("settings").upsert({
+        key: PENDING_DELETE_PREFIX + normalized,
+        value: normalized,
+        updated_at: new Date().toISOString(),
+    });
+    if (error) console.error("Failed to persist pending device delete:", error.message);
+    await forgetDeviceUser(normalized);
 
-    const deviceList = Array.from(devices.values());
+    const deviceList = await listDevices();
     if (deviceList.length === 0) {
         console.log(
             `No device online — pending fingerprint delete for PIN ${normalized}`
         );
-        return;
+        return false;
     }
 
     for (const device of deviceList) {
-        enqueueDeviceUserDelete(device.serialNumber, normalized);
+        await enqueueDeviceUserDelete(device.serialNumber, normalized);
+    }
+    return true;
+}
+
+/**
+ * Queue deletes recorded while the device was offline. Runs on a handshake
+ * and otherwise at most every few minutes, not on every poll.
+ */
+async function flushPendingDeviceDeletes(deviceSN: string, force = false) {
+    if (!deviceSN) return;
+    const checkedAt = pendingDeletesCheckedAt.get(deviceSN) ?? 0;
+    if (!force && Date.now() - checkedAt < PENDING_DELETE_CHECK_MS) return;
+    pendingDeletesCheckedAt.set(deviceSN, Date.now());
+
+    const { data, error } = await supabase
+        .from("settings")
+        .select("key, value")
+        .like("key", "pending_device_delete%");
+    if (error) {
+        console.error("Failed to load pending device deletes:", error.message);
+        return;
+    }
+
+    for (const row of data || []) {
+        if (row.key.startsWith(PENDING_DELETE_PREFIX)) {
+            await enqueueDeviceUserDelete(deviceSN, row.value);
+        } else if (row.key === LEGACY_PENDING_DELETES_KEY) {
+            await convertLegacyPendingDeletes(deviceSN, row.value);
+        }
     }
 }
 
-function flushPendingDeviceDeletes(deviceSN: string) {
-    if (!deviceSN || pendingDeviceDeletes.size === 0) return;
-    for (const pin of pendingDeviceDeletes) {
-        enqueueDeviceUserDelete(deviceSN, pin);
+async function convertLegacyPendingDeletes(deviceSN: string, value: string) {
+    let pins: string[] = [];
+    try {
+        const parsed = JSON.parse(value);
+        if (Array.isArray(parsed)) {
+            pins = parsed.map((pin) => String(pin ?? "").trim()).filter(Boolean);
+        }
+    } catch (err) {
+        console.error("Invalid pending_device_deletes value:", err);
+        return;
     }
+    if (pins.length > 0) {
+        const { error } = await supabase.from("settings").upsert(
+            pins.map((pin) => ({
+                key: PENDING_DELETE_PREFIX + pin,
+                value: pin,
+                updated_at: new Date().toISOString(),
+            }))
+        );
+        if (error) {
+            console.error("Failed to convert pending device deletes:", error.message);
+            return;
+        }
+    }
+    await supabase.from("settings").delete().eq("key", LEGACY_PENDING_DELETES_KEY);
+    for (const pin of pins) await enqueueDeviceUserDelete(deviceSN, pin);
 }
 
-function markDeviceDeleteSent(command: string) {
+async function markDeviceDeleteSent(command: string) {
     const match = command.match(/^DATA DELETE USERINFO PIN=(\S+)/);
     if (!match) return;
-    const pin = match[1];
-    if (!pendingDeviceDeletes.delete(pin)) return;
-    void persistPendingDeviceDeletes();
-    console.log(`Pending device delete cleared for PIN ${pin}`);
+    const { error } = await supabase
+        .from("settings")
+        .delete()
+        .eq("key", PENDING_DELETE_PREFIX + match[1]);
+    if (error) {
+        console.error("Failed to clear pending device delete:", error.message);
+        return;
+    }
+    console.log(`Pending device delete cleared for PIN ${match[1]}`);
 }
 
 // ---------------------------------------------------------
 // K40 polls this endpoint for commands
 // ---------------------------------------------------------
 
-app.get("/iclock/getrequest", (req: Request, res: Response) => {
+app.get("/iclock/getrequest", async (req: Request, res: Response) => {
 
     const sn = String(req.query.SN || "");
 
     // The device polls this endpoint continuously, so treat a poll as
     // proof the device is alive and reachable.
-    registerDevice(req, sn);
+    await touchDevice(sn, req.ip);
 
-    // Re-queue any deletes that were requested while the device was offline
-    // (or before this server process started).
-    flushPendingDeviceDeletes(sn);
+    // Re-queue any deletes that were requested while the device was offline.
+    await flushPendingDeviceDeletes(sn);
 
     console.log("\n----------------------------------------");
     console.log("DEVICE COMMAND POLL");
@@ -1340,9 +1254,9 @@ app.get("/iclock/getrequest", (req: Request, res: Response) => {
 
     console.log("Device:", sn);
 
-    const queue = commandQueues.get(sn);
+    const entry = sn ? await nextCommand(sn) : null;
 
-    if (!queue || queue.length === 0) {
+    if (!entry) {
 
         console.log("No commands waiting.");
 
@@ -1362,8 +1276,7 @@ app.get("/iclock/getrequest", (req: Request, res: Response) => {
      * Command IDs must be simple integers (assigned at queue time).
      */
 
-    const entry = queue.shift()!;
-    markDeviceDeleteSent(entry.command);
+    await markDeviceDeleteSent(entry.command);
 
     const response = `C:${entry.id}:${entry.command}\n`;
 
@@ -1378,12 +1291,12 @@ app.get("/iclock/getrequest", (req: Request, res: Response) => {
 // Device command result
 // ---------------------------------------------------------
 
-app.post("/iclock/devicecmd", (req: Request, res: Response) => {
+app.post("/iclock/devicecmd", async (req: Request, res: Response) => {
 
     const sn = String(req.query.SN || "");
 
     // A command result proves the device is alive.
-    registerDevice(req, sn);
+    await touchDevice(sn, req.ip);
 
     console.log("\n----------------------------------------");
     console.log("DEVICE COMMAND RESULT");
@@ -1407,14 +1320,11 @@ app.post("/iclock/devicecmd", (req: Request, res: Response) => {
         const id = params.get("ID") || "";
         const returnCode = params.get("Return") ?? "";
         const cmd = params.get("CMD") || "";
-        const pending = id ? pendingCommandById.get(Number(id)) : undefined;
-        if (pending) pendingCommandById.delete(Number(id));
 
-        deviceCommandResults.unshift({
+        const { queuedCommand } = await saveResult({
             deviceSN: sn,
             id,
             command: cmd,
-            queuedCommand: pending?.command,
             returnCode,
             cmd: cmd,
             // Full body so multi-line payloads (e.g. SHELL output or the
@@ -1422,12 +1332,10 @@ app.post("/iclock/devicecmd", (req: Request, res: Response) => {
             body: trimmed,
             at: new Date().toISOString(),
         });
-        // Keep only the most recent results.
-        if (deviceCommandResults.length > 50) deviceCommandResults.pop();
 
         console.log(
             `  Result ID=${id} Return=${returnCode} CMD=${cmd}` +
-                (pending ? ` ← ${pending.command}` : "")
+                (queuedCommand ? ` ← ${queuedCommand}` : "")
         );
     }
 
@@ -1442,8 +1350,9 @@ app.post("/iclock/devicecmd", (req: Request, res: Response) => {
  * POST /iclock/devicecmd. Return=0 means the device accepted and
  * executed the command; anything else means it rejected it.
  */
-app.get("/api/debug/device-results", (_req: Request, res: Response) => {
-    res.json({ count: deviceCommandResults.length, results: deviceCommandResults });
+app.get("/api/debug/device-results", async (_req: Request, res: Response) => {
+    const results = await recentResults();
+    res.json({ count: results.length, results });
 });
 
 // ---------------------------------------------------------
@@ -1466,48 +1375,13 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
     const dateFilter = String(req.query.date || "");
     const pinFilter = String(req.query.pin || "");
 
-    const batchMap = await loadBatchMap();
-    const suspensionMap = await loadSuspensionMap();
-    const lateExcusals = await loadLateExcusals(dateFilter || undefined);
-
-    // Fetch prefects so we only return house prefect attendance and can
-    // resolve batch / gate-duty late cutoffs by prefect id.
-    const { data: prefectRows, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("id, pin, batch_id");
-
-    if (prefectErr) {
-        res.status(500).json({ error: prefectErr.message });
-        return;
-    }
-
-    const prefectByPin = new Map(
-        (prefectRows || []).map((r: any) => [r.pin, r])
-    );
-
-    // Gate assignments keyed by "dayOfWeek:prefectId"
-    const { data: dutyRows, error: dutyErr } = await supabase
-        .from("gate_sheet")
-        .select("prefect_id, day_of_week");
-
-    if (dutyErr) {
-        res.status(500).json({ error: dutyErr.message });
-        return;
-    }
-
-    const gateDutyKeys = new Set(
-        (dutyRows || []).map(
-            (r: any) => `${r.day_of_week}:${r.prefect_id}`
-        )
-    );
-
-    let records: any[];
-    try {
-        records = await fetchAllRows((from, to) => {
-            let query = supabase
+    const loadRecords = () =>
+        fetchAllRows((from, to) => {
+            let query = cachedDb
                 .from("attendance_records")
                 .select("*")
                 .order("timestamp", { ascending: false })
+                .order("id", { ascending: false })
                 .range(from, to);
 
             if (dateFilter) {
@@ -1520,18 +1394,54 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
 
             return query;
         });
+
+    // Prefects are loaded so we only return house prefect attendance and can
+    // resolve batch / gate-duty late cutoffs by prefect id.
+    let loaded;
+    try {
+        loaded = await Promise.all([
+            loadBatchMap(),
+            loadSuspensionMap(cachedDb),
+            loadLateExcusals(dateFilter || undefined),
+            cachedDb.from("prefects").select("id, pin, batch_id"),
+            cachedDb.from("gate_sheet").select("prefect_id, day_of_week"),
+            loadRecords(),
+            loadSpecialEventWindows(cachedDb),
+        ]);
     } catch (err: any) {
         res.status(500).json({ error: err.message || String(err) });
+        return;
+    }
+    const [
+        batchMap,
+        suspensionMap,
+        lateExcusals,
+        { data: prefectRows, error: prefectErr },
+        { data: dutyRows, error: dutyErr },
+        records,
+        eventWindows,
+    ] = loaded;
+
+    if (prefectErr) {
+        res.status(500).json({ error: prefectErr.message });
         return;
     }
 
-    let eventWindows: SpecialEventWindow[] = [];
-    try {
-        eventWindows = await loadSpecialEventWindows();
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
+    const prefectByPin = new Map(
+        (prefectRows || []).map((r: any) => [r.pin, r])
+    );
+
+    // Gate assignments keyed by "dayOfWeek:prefectId"
+    if (dutyErr) {
+        res.status(500).json({ error: dutyErr.message });
         return;
     }
+
+    const gateDutyKeys = new Set(
+        (dutyRows || []).map(
+            (r: any) => `${r.day_of_week}:${r.prefect_id}`
+        )
+    );
 
     // Filter to house prefects only; event-window punches belong on
     // /events, not the daily live log.
@@ -1539,7 +1449,11 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
         prefectByPin.has(row.pin) && !isSpecialEventPunch(row.timestamp, eventWindows)
     );
 
-    // Enrich with user names from the in-memory cache
+    // Scans saved without a name fall back to the name stored on the device
+    const users = prefectRecords.some((row: any) => !row.name)
+        ? await listDeviceUsers()
+        : new Map<string, DeviceUser>();
+
     res.json({
         count: prefectRecords.length,
         events: prefectRecords.map((row: any) => {
@@ -1581,10 +1495,69 @@ app.get("/api/attendance", async (req: Request, res: Response) => {
  * A prefect is any user whose PIN matches a row in the prefects table.
  */
 app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
-    // Fetch all prefect pins
-    const { data: prefectRows, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("pin");
+    // One row per date, computed in Postgres (migrations/attendance-dates.sql).
+    const summary = await cachedDb.rpc("attendance_dates", {}, { get: true });
+    if (!summary.error) {
+        res.json({
+            dates: (summary.data || []).map((row: any) => ({
+                date: row.date,
+                prefectCount: row.prefect_count,
+                totalRecords: row.total_records,
+                hasGate: row.has_gate,
+            })),
+        });
+        return;
+    }
+    console.error(
+        "attendance_dates() failed, scanning every record instead (is migrations/attendance-dates.sql applied?):",
+        summary.error.message
+    );
+
+    // Paged: each of these tables can exceed Supabase's 1000-row response cap.
+    const loadSaved = (table: "gate_attendance" | "slot_attendance") =>
+        fetchAllRows((from, to) =>
+            cachedDb
+                .from(table)
+                .select("date, prefect_id")
+                .eq("saved", true)
+                .order("id", { ascending: true })
+                .range(from, to)
+        );
+
+    let loaded;
+    try {
+        loaded = await Promise.all([
+            cachedDb.from("prefects").select("id, pin"),
+            loadSpecialEventWindows(cachedDb),
+            fetchAllRows((from, to) =>
+                cachedDb
+                    .from("attendance_records")
+                    .select("date, pin, timestamp")
+                    .order("id", { ascending: true })
+                    .range(from, to)
+            ),
+            loadSaved("gate_attendance"),
+            // Soft-fail if the migration hasn't been applied yet so the dates
+            // list still works from fingerprint + gate attendance alone.
+            loadSaved("slot_attendance").catch((err: any) => {
+                console.error(
+                    "slot_attendance list query failed (is the migration applied?):",
+                    err.message
+                );
+                return [];
+            }),
+        ]);
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
+        return;
+    }
+    const [
+        { data: prefectRows, error: prefectErr },
+        eventWindows,
+        allRecords,
+        gateRows,
+        slotAttRows,
+    ] = loaded;
 
     if (prefectErr) {
         res.status(500).json({ error: prefectErr.message });
@@ -1593,29 +1566,6 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
 
     const pinSet = new Set((prefectRows || []).map((r) => r.pin));
     const idToPin = new Map((prefectRows || []).map((r: any) => [r.id, r.pin]));
-
-    let eventWindows: SpecialEventWindow[] = [];
-    try {
-        eventWindows = await loadSpecialEventWindows();
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
-        return;
-    }
-
-    // Fetch all distinct dates with attendance records (paged — table can
-    // exceed Supabase's default 1000-row response cap).
-    let allRecords: { date: string; pin: string; timestamp: string }[];
-    try {
-        allRecords = await fetchAllRows((from, to) =>
-            supabase
-                .from("attendance_records")
-                .select("date, pin, timestamp")
-                .range(from, to)
-        );
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
-        return;
-    }
 
     // Group raw scans by date (prefects only). Event-window punches
     // are not daily attendance dates.
@@ -1634,18 +1584,8 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
 
     // A date is also an attendance date if its gate attendance was saved,
     // even when no fingerprint was scanned that day.
-    const { data: gateRows, error: gateErr } = await supabase
-        .from("gate_attendance")
-        .select("date, prefect_id")
-        .eq("saved", true);
-
-    if (gateErr) {
-        res.status(500).json({ error: gateErr.message });
-        return;
-    }
-
     const gateMap = new Map<string, { pins: Set<string>; hasGate: boolean }>();
-    for (const row of gateRows || []) {
+    for (const row of gateRows) {
         let bucket = gateMap.get(row.date);
         if (!bucket) {
             bucket = { pins: new Set(), hasGate: true };
@@ -1657,21 +1597,7 @@ app.get("/api/attendance/dates", async (_req: Request, res: Response) => {
     }
 
     // Same for saved 11:15 / 1:30 slot attendance.
-    // Soft-fail if the migration hasn't been applied yet so the dates
-    // list still works from fingerprint + gate attendance alone.
-    const { data: slotAttRows, error: slotAttListErr } = await supabase
-        .from("slot_attendance")
-        .select("date, prefect_id")
-        .eq("saved", true);
-
-    if (slotAttListErr) {
-        console.error(
-            "slot_attendance list query failed (is the migration applied?):",
-            slotAttListErr.message
-        );
-    }
-
-    for (const row of slotAttListErr ? [] : slotAttRows || []) {
+    for (const row of slotAttRows) {
         let bucket = gateMap.get(row.date);
         if (!bucket) {
             bucket = { pins: new Set(), hasGate: true };
@@ -1720,20 +1646,67 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         return;
     }
 
-    const batchMap = await loadBatchMap();
-    const suspensionMap = await loadSuspensionMap();
-    const lateExcusals = await loadLateExcusals(date);
+    // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
+    // only stores Mon–Fri (1–5), so weekends match no rows.
+    const dayOfWeek = dayOfWeekForDate(date);
 
-    const { data: batchRows } = await supabase
-        .from("batches")
-        .select("id, name, morning_signin_time, extended")
-        .order("name", { ascending: true });
-
-    // Fetch all prefects (gate list shows every prefect, sorted by name)
-    const { data: prefectRows, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("*")
-        .order("name", { ascending: true });
+    // Independent reads, so the page waits for the slowest one, not the sum.
+    let loaded;
+    try {
+        loaded = await Promise.all([
+            loadBatchMap(),
+            loadSuspensionMap(cachedDb),
+            loadLateExcusals(date),
+            cachedDb
+                .from("batches")
+                .select("id, name, morning_signin_time, extended")
+                .order("name", { ascending: true }),
+            // The gate list shows every prefect, sorted by name
+            cachedDb.from("prefects").select("*").order("name", { ascending: true }),
+            cachedDb
+                .from("gate_sheet")
+                .select("prefect_id, assignment")
+                .eq("day_of_week", dayOfWeek),
+            // Ascending so the earliest scan wins per slot. Must page — a
+            // flooded day can exceed the 1000-row cap and otherwise drop
+            // later 11:15 / 1:30 punches.
+            fetchAllRows((from, to) =>
+                cachedDb
+                    .from("attendance_records")
+                    .select("pin, name, time, timestamp")
+                    .eq("date", date)
+                    .order("time", { ascending: true })
+                    .order("id", { ascending: true })
+                    .range(from, to)
+            ),
+            loadSpecialEventWindows(cachedDb),
+            cachedDb
+                .from("gate_attendance")
+                .select("prefect_id, status, saved")
+                .eq("date", date),
+            cachedDb
+                .from("slot_attendance")
+                .select("prefect_id, slot, status, saved")
+                .eq("date", date),
+            loadLeaveExcuseOverlay(date, cachedDb),
+        ]);
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
+        return;
+    }
+    const [
+        batchMap,
+        suspensionMap,
+        lateExcusals,
+        { data: batchRows },
+        { data: prefectRows, error: prefectErr },
+        { data: dutyRows, error: dutyErr },
+        rows,
+        eventWindows,
+        { data: gateRows, error: gateErr },
+        { data: slotRows, error: slotAttErr },
+        leaveOverlay,
+    ] = loaded;
 
     if (prefectErr) {
         res.status(500).json({ error: prefectErr.message });
@@ -1743,45 +1716,14 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     const prefects = prefectRows || [];
     const prefectByPin = new Map(prefects.map((p: any) => [p.pin, p]));
 
-    // Weekday for this calendar date (1 = Mon ... 7 = Sun). Gate sheet
-    // only stores Mon–Fri (1–5). Loaded before slots so morning late
-    // can use the batch / gate-duty vs 07:00 cutoff.
-    const dayOfWeek = dayOfWeekForDate(date);
-
-    const gateAssignmentByPrefect = new Map<number, string>();
-    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
-        const { data: dutyRows, error: dutyErr } = await supabase
-            .from("gate_sheet")
-            .select("prefect_id, assignment")
-            .eq("day_of_week", dayOfWeek);
-
-        if (dutyErr) {
-            res.status(500).json({ error: dutyErr.message });
-            return;
-        }
-
-        for (const row of dutyRows || []) {
-            gateAssignmentByPrefect.set(row.prefect_id, row.assignment);
-        }
-    }
-
-    // Fetch all records for this date (ascending so the earliest scan wins
-    // per slot). Must page — a flooded day can exceed the 1000-row cap and
-    // otherwise drop later 11:15 / 1:30 punches.
-    let rows: any[];
-    try {
-        rows = await fetchAllRows((from, to) =>
-            supabase
-                .from("attendance_records")
-                .select("*")
-                .eq("date", date)
-                .order("time", { ascending: true })
-                .range(from, to)
-        );
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
+    if (dutyErr) {
+        res.status(500).json({ error: dutyErr.message });
         return;
     }
+
+    const gateAssignmentByPrefect = new Map<number, string>(
+        (dutyRows || []).map((row: any) => [row.prefect_id, row.assignment])
+    );
 
     const slots: Record<SignInSlot, any[]> = { morning: [], second: [], third: [] };
     const seen: Record<SignInSlot, Set<string>> = {
@@ -1789,14 +1731,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         second: new Set(),
         third: new Set(),
     };
-
-    let eventWindows: SpecialEventWindow[] = [];
-    try {
-        eventWindows = await loadSpecialEventWindows();
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || String(err) });
-        return;
-    }
 
     for (const row of rows) {
         const prefect: any = prefectByPin.get(row.pin);
@@ -1832,11 +1766,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     }
 
     // Saved gate-attendance rows for this date
-    const { data: gateRows, error: gateErr } = await supabase
-        .from("gate_attendance")
-        .select("*")
-        .eq("date", date);
-
     if (gateErr) {
         res.status(500).json({ error: gateErr.message });
         return;
@@ -1884,11 +1813,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
     // Soft-fail if slot_attendance isn't migrated yet: still return the
     // morning-prefect roster so the tabs aren't blank; save will error
     // until the table exists.
-    const { data: slotRows, error: slotAttErr } = await supabase
-        .from("slot_attendance")
-        .select("*")
-        .eq("date", date);
-
     if (slotAttErr) {
         console.error(
             "slot_attendance query failed (is the migration applied?):",
@@ -1931,7 +1855,6 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
         return { saved, entries };
     };
 
-    const leaveOverlay = await loadLeaveExcuseOverlay(date);
     const leaveExcuseLists = formatLeaveExcuseLists(leaveOverlay);
 
     res.json({
@@ -1965,7 +1888,7 @@ app.get("/api/attendance/date/:date", async (req: Request, res: Response) => {
  * Returns batch morning sign-in times (the only configurable cutoffs).
  */
 app.get("/api/settings", async (_req: Request, res: Response) => {
-    const { data, error } = await supabase
+    const { data, error } = await cachedDb
         .from("batches")
         .select("id, name, morning_signin_time, extended")
         .order("name", { ascending: true });
@@ -2633,10 +2556,10 @@ function maxDateStr(a: string, b: string): string {
 }
 
 /** Load ES/EG prefect overlays from leave_excuses covering a calendar date. */
-async function loadLeaveExcuseOverlay(date: string): Promise<LeaveExcuseOverlay> {
+async function loadLeaveExcuseOverlay(date: string, db = supabase): Promise<LeaveExcuseOverlay> {
     const overlay = emptyLeaveExcuseOverlay();
 
-    const { data, error } = await supabase
+    const { data, error } = await db
         .from("leave_excuses")
         .select(
             `
@@ -3122,7 +3045,7 @@ app.get("/api/leave-excuses", async (req: Request, res: Response) => {
         return;
     }
 
-    let query = supabase
+    let query = cachedDb
         .from("leave_excuses")
         .select(LEAVE_EXCUSE_SELECT)
         .order("start_date", { ascending: false })
@@ -3569,28 +3492,36 @@ async function upsertGeneralAttendanceEntries(
  * List named off-site / special-duty attendance records, newest first.
  */
 app.get("/api/general-attendance", async (_req: Request, res: Response) => {
-    const { data: records, error: recordsErr } = await supabase
-        .from("general_attendance")
-        .select("id, name, date, created_at")
-        .order("date", { ascending: false })
-        .order("id", { ascending: false });
+    // Paged: one row per prefect per record soon passes the 1000-row cap.
+    let loaded;
+    try {
+        loaded = await Promise.all([
+            cachedDb
+                .from("general_attendance")
+                .select("id, name, date, created_at")
+                .order("date", { ascending: false })
+                .order("id", { ascending: false }),
+            fetchAllRows((from, to) =>
+                cachedDb
+                    .from("general_attendance_entries")
+                    .select("record_id")
+                    .order("id", { ascending: true })
+                    .range(from, to)
+            ),
+        ]);
+    } catch (err: any) {
+        res.status(500).json({ error: err.message || String(err) });
+        return;
+    }
+    const [{ data: records, error: recordsErr }, entryRows] = loaded;
 
     if (recordsErr) {
         res.status(500).json({ error: recordsErr.message });
         return;
     }
 
-    const { data: entryRows, error: entriesErr } = await supabase
-        .from("general_attendance_entries")
-        .select("record_id");
-
-    if (entriesErr) {
-        res.status(500).json({ error: entriesErr.message });
-        return;
-    }
-
     const counts = new Map<number, number>();
-    for (const row of entryRows || []) {
+    for (const row of entryRows) {
         const id = Number(row.record_id);
         counts.set(id, (counts.get(id) || 0) + 1);
     }
@@ -3619,11 +3550,25 @@ app.get("/api/general-attendance/:id", async (req: Request, res: Response) => {
         return;
     }
 
-    const { data: record, error: recordErr } = await supabase
-        .from("general_attendance")
-        .select("*")
-        .eq("id", id)
-        .maybeSingle();
+    const [
+        { data: record, error: recordErr },
+        { data: prefects, error: prefectErr },
+        { data: entryRows, error: entriesErr },
+    ] = await Promise.all([
+        cachedDb
+            .from("general_attendance")
+            .select("*")
+            .eq("id", id)
+            .maybeSingle(),
+        cachedDb
+            .from("prefects")
+            .select("id, pin, name, class, code")
+            .order("name", { ascending: true }),
+        cachedDb
+            .from("general_attendance_entries")
+            .select("prefect_id, status")
+            .eq("record_id", id),
+    ]);
 
     if (recordErr) {
         res.status(500).json({ error: recordErr.message });
@@ -3634,20 +3579,10 @@ app.get("/api/general-attendance/:id", async (req: Request, res: Response) => {
         return;
     }
 
-    const { data: prefects, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("id, pin, name, class, code")
-        .order("name", { ascending: true });
-
     if (prefectErr) {
         res.status(500).json({ error: prefectErr.message });
         return;
     }
-
-    const { data: entryRows, error: entriesErr } = await supabase
-        .from("general_attendance_entries")
-        .select("prefect_id, status")
-        .eq("record_id", id);
 
     if (entriesErr) {
         res.status(500).json({ error: entriesErr.message });
@@ -3869,9 +3804,9 @@ function mapSpecialEventRow(row: any, now: string) {
     };
 }
 
-async function punchesInWindow(startAt: string, endAt: string): Promise<any[]> {
+async function punchesInWindow(startAt: string, endAt: string, db = supabase): Promise<any[]> {
     return fetchAllRows((from, to) =>
-        supabase
+        db
             .from("attendance_records")
             .select("pin, name, timestamp, time")
             .gte("timestamp", startAt)
@@ -4067,7 +4002,7 @@ function matchSpecialEventExcuses(
 app.get("/api/special-events", async (_req: Request, res: Response) => {
     let events: any[] | null = null;
     let error: { message: string } | null = null;
-    const listed = await supabase
+    const listed = await cachedDb
         .from("special_events")
         .select(
             "id, name, start_at, end_at, created_at, updated_at, attendance_saved_at, excuses_applied_at"
@@ -4078,7 +4013,7 @@ app.get("/api/special-events", async (_req: Request, res: Response) => {
     error = listed.error;
 
     if (error && /attendance_saved_at|excuses_applied_at/.test(error.message)) {
-        const fallback = await supabase
+        const fallback = await cachedDb
             .from("special_events")
             .select("id, name, start_at, end_at, created_at, updated_at")
             .order("start_at", { ascending: false })
@@ -4107,16 +4042,25 @@ app.get("/api/special-events", async (_req: Request, res: Response) => {
         .map((row: any) => row.id as number);
     const savedPresent = new Map<number, number>();
     if (savedIds.length > 0) {
-        const { data: entryRows, error: entryErr } = await supabase
-            .from("special_event_entries")
-            .select("event_id")
-            .in("event_id", savedIds)
-            .eq("status", "Present");
-        if (entryErr && !isEventAttendanceMissing(entryErr.message)) {
-            res.status(500).json({ error: entryErr.message });
-            return;
+        // Paged: one row per present prefect per event passes the 1000-row cap.
+        let entryRows: any[] = [];
+        try {
+            entryRows = await fetchAllRows((from, to) =>
+                cachedDb
+                    .from("special_event_entries")
+                    .select("event_id")
+                    .in("event_id", savedIds)
+                    .eq("status", "Present")
+                    .order("id", { ascending: true })
+                    .range(from, to)
+            );
+        } catch (err: any) {
+            if (!isEventAttendanceMissing(err.message)) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
         }
-        for (const row of entryRows || []) {
+        for (const row of entryRows) {
             const eventId = Number(row.event_id);
             savedPresent.set(eventId, (savedPresent.get(eventId) || 0) + 1);
         }
@@ -4135,13 +4079,13 @@ app.get("/api/special-events", async (_req: Request, res: Response) => {
             unsaved[0].end_at
         );
         try {
-            punches = await punchesInWindow(minStart, maxEnd);
+            punches = await punchesInWindow(minStart, maxEnd, cachedDb);
         } catch (err: any) {
             res.status(500).json({ error: err.message || String(err) });
             return;
         }
 
-        const { data: prefectRows, error: prefectErr } = await supabase
+        const { data: prefectRows, error: prefectErr } = await cachedDb
             .from("prefects")
             .select("pin");
         if (prefectErr) {
@@ -4185,7 +4129,7 @@ async function suggestedEventExcuses(startAt: string, endAt: string): Promise<st
         return "";
     }
 
-    const { data, error } = await supabase
+    const { data, error } = await cachedDb
         .from("leave_excuses")
         .select(
             `
@@ -4236,7 +4180,7 @@ app.get("/api/special-events/:id", async (req: Request, res: Response) => {
         return;
     }
 
-    const { data: event, error } = await supabase
+    const { data: event, error } = await cachedDb
         .from("special_events")
         .select("*")
         .eq("id", id)
@@ -4273,18 +4217,17 @@ app.get("/api/special-events/:id", async (req: Request, res: Response) => {
         }
     }
 
-    const { data: prefects, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("id, pin, name, class, code, batch_id")
-        .order("name", { ascending: true });
+    const [{ data: prefects, error: prefectErr }, suggestedExcused] = await Promise.all([
+        cachedDb
+            .from("prefects")
+            .select("id, pin, name, class, code, batch_id")
+            .order("name", { ascending: true }),
+        excusesAt ? "" : suggestedEventExcuses(event.start_at, event.end_at),
+    ]);
     if (prefectErr) {
         res.status(500).json({ error: prefectErr.message });
         return;
     }
-
-    const suggestedExcused = excusesAt
-        ? ""
-        : await suggestedEventExcuses(event.start_at, event.end_at);
 
     const base = {
         ...mapSpecialEventRow(event, nowSl),
@@ -4298,7 +4241,7 @@ app.get("/api/special-events/:id", async (req: Request, res: Response) => {
     if (!savedAt) {
         let punches: any[] = [];
         try {
-            punches = await punchesInWindow(event.start_at, event.end_at);
+            punches = await punchesInWindow(event.start_at, event.end_at, cachedDb);
         } catch (err: any) {
             res.status(500).json({ error: err.message || String(err) });
             return;
@@ -4331,7 +4274,7 @@ app.get("/api/special-events/:id", async (req: Request, res: Response) => {
         return;
     }
 
-    const { data: entryRows, error: entriesErr } = await supabase
+    const { data: entryRows, error: entriesErr } = await cachedDb
         .from("special_event_entries")
         .select("prefect_id, status, signed_in_at")
         .eq("event_id", id);
@@ -4717,19 +4660,23 @@ app.delete("/api/special-events/:id", async (req: Request, res: Response) => {
  * where 1 = Monday ... 5 = Friday.
  */
 app.get("/api/gate-sheet", async (_req: Request, res: Response) => {
-    const { data: prefectRows, error: prefectErr } = await supabase
-        .from("prefects")
-        .select("*")
-        .order("name", { ascending: true });
+    const [
+        { data: prefectRows, error: prefectErr },
+        { data: sheetRows, error: sheetErr },
+    ] = await Promise.all([
+        cachedDb
+            .from("prefects")
+            .select("*")
+            .order("name", { ascending: true }),
+        cachedDb
+            .from("gate_sheet")
+            .select("prefect_id, day_of_week, assignment"),
+    ]);
 
     if (prefectErr) {
         res.status(500).json({ error: prefectErr.message });
         return;
     }
-
-    const { data: sheetRows, error: sheetErr } = await supabase
-        .from("gate_sheet")
-        .select("prefect_id, day_of_week, assignment");
 
     if (sheetErr) {
         res.status(500).json({ error: sheetErr.message });
@@ -4868,8 +4815,8 @@ app.put("/api/gate-sheet", async (req: Request, res: Response) => {
  *
  * Returns all known users.
  */
-app.get("/api/users", (_req: Request, res: Response) => {
-    const allUsers = Array.from(users.values());
+app.get("/api/users", async (_req: Request, res: Response) => {
+    const allUsers = Array.from((await listDeviceUsers()).values());
 
     res.json({
         count: allUsers.length,
@@ -4877,7 +4824,8 @@ app.get("/api/users", (_req: Request, res: Response) => {
             pin: u.PIN,
             name: u.Name || null,
             privilege: u.Pri ?? u.Privilege ?? "0",
-            card: u.Card || null
+            // Card numbers are not kept (see deviceStore.ts)
+            card: null
         }))
     });
 });
@@ -4888,21 +4836,25 @@ app.get("/api/users", (_req: Request, res: Response) => {
  * Returns all batches with their member prefects.
  */
 app.get("/api/batches", async (_req: Request, res: Response) => {
-    const { data: batches, error } = await supabase
-        .from("batches")
-        .select("*")
-        .order("name", { ascending: true });
+    const [
+        { data: batches, error },
+        { data: prefects, error: prefErr },
+    ] = await Promise.all([
+        cachedDb
+            .from("batches")
+            .select("*")
+            .order("name", { ascending: true }),
+        cachedDb
+            .from("prefects")
+            .select("id, name, class, code, pin, registered, batch_id, created_at")
+            .not("batch_id", "is", null)
+            .order("name", { ascending: true }),
+    ]);
 
     if (error) {
         res.status(500).json({ error: error.message });
         return;
     }
-
-    const { data: prefects, error: prefErr } = await supabase
-        .from("prefects")
-        .select("id, name, class, code, pin, registered, batch_id, created_at")
-        .not("batch_id", "is", null)
-        .order("name", { ascending: true });
 
     if (prefErr) {
         res.status(500).json({ error: prefErr.message });
@@ -4933,7 +4885,7 @@ app.get("/api/batches/:id", async (req: Request, res: Response) => {
         return;
     }
 
-    const batch = await fetchBatchWithMembers(id);
+    const batch = await fetchBatchWithMembers(id, cachedDb);
     if (!batch) {
         res.status(404).json({ error: "Batch not found" });
         return;
@@ -5127,7 +5079,7 @@ function serializeTieDuty(row: any) {
  * latest duty date first.
  */
 app.get("/api/tie-duties", async (_req: Request, res: Response) => {
-    const { data, error } = await supabase
+    const { data, error } = await cachedDb
         .from("tie_duties")
         .select("*, tie_duty_members(*)")
         .order("duty_date", { ascending: false })
@@ -5486,7 +5438,7 @@ function isEnrolledFlag(value: unknown): boolean {
  * Returns all house prefects from the database.
  */
 app.get("/api/prefects", async (_req: Request, res: Response) => {
-    const { data: rows, error } = await supabase
+    const { data: rows, error } = await cachedDb
         .from("prefects")
         .select("*")
         .order("name", { ascending: true });
@@ -5633,13 +5585,15 @@ app.put("/api/prefects/:id", async (req: Request, res: Response) => {
         return;
     }
 
+    if (name !== existing.name) await forgetDeviceUser(updated.pin);
+
     // Keep the name shown on the ZKTeco device in sync
     if (updated.registered && name !== existing.name) {
-        const deviceList = Array.from(devices.values());
+        const deviceList = await listDevices();
         if (deviceList.length > 0) {
             const deviceSN = deviceList[0].serialNumber;
             const zkName = name.replace(/\t/g, " ");
-            queueCommand(deviceSN, `DATA UPDATE USERINFO PIN=${updated.pin}\tName=${zkName}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0`);
+            await queueCommands(deviceSN, [`DATA UPDATE USERINFO PIN=${updated.pin}\tName=${zkName}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0`]);
             console.log(`Queued device name update for PIN ${updated.pin}: ${zkName}`);
         }
     }
@@ -5688,7 +5642,7 @@ app.delete("/api/prefects/:id", async (req: Request, res: Response) => {
     // Always remove the user + fingerprint from the ZKTeco device.
     // Queued immediately if a device is online; otherwise persisted and
     // flushed on the next device poll.
-    removeUserFromDevice(prefect.pin);
+    const deleteQueued = await removeUserFromDevice(prefect.pin);
 
     await supabase
         .from("prefects")
@@ -5733,7 +5687,7 @@ app.delete("/api/prefects/:id", async (req: Request, res: Response) => {
         name: prefect.name,
         code: prefect.code || null,
         pin: prefect.pin,
-        deviceCleanup: devices.size > 0 ? "queued" : "pending",
+        deviceCleanup: deleteQueued ? "queued" : "pending",
     });
 });
 
@@ -5763,7 +5717,7 @@ app.post("/api/prefects/:id/register-device", async (req: Request, res: Response
     }
 
     // Get the first connected device
-    const deviceList = Array.from(devices.values());
+    const deviceList = await listDevices();
 
     if (deviceList.length === 0) {
         res.status(503).json({ error: "No ZKTeco device is connected" });
@@ -5786,14 +5740,12 @@ app.post("/api/prefects/:id/register-device", async (req: Request, res: Response
 
     // Step 1: Create/update the user on the device
     const userCommand = `DATA UPDATE USERINFO PIN=${prefect.pin}\tName=${zkName}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0`;
-    queueCommand(deviceSN, userCommand);
-
     // Step 2: Trigger fingerprint enrollment on the device.
     // ENROLL_FP tells the K40 Pro to show "Place your finger" on screen.
     // PIN = user ID, FID = finger slot (0 = first finger),
     // RETRY = number of attempts allowed, OVERWRITE = 1 to replace existing.
     const enrollCommand = `ENROLL_FP PIN=${prefect.pin}\tFID=0\tRETRY=3\tOVERWRITE=1`;
-    queueCommand(deviceSN, enrollCommand);
+    await queueCommands(deviceSN, [userCommand, enrollCommand]);
 
     console.log(`\nQueued device registration for prefect: ${prefect.name} (PIN: ${prefect.pin})`);
     console.log(`Queued ENROLL_FP for PIN ${prefect.pin} on device ${deviceSN}`);
@@ -5836,7 +5788,7 @@ app.post("/api/prefects/:id/unregister-device", async (req: Request, res: Respon
         return;
     }
 
-    const deviceList = Array.from(devices.values());
+    const deviceList = await listDevices();
 
     if (deviceList.length === 0) {
         res.status(503).json({ error: "No ZKTeco device is connected" });
@@ -5846,7 +5798,7 @@ app.post("/api/prefects/:id/unregister-device", async (req: Request, res: Respon
     const deviceSN = deviceList[0].serialNumber;
 
     // Remove the user (and their fingerprint templates) from the device
-    removeUserFromDevice(prefect.pin);
+    await removeUserFromDevice(prefect.pin);
     console.log(`Queued unenroll (DELETE USERINFO) for PIN ${prefect.pin} on device ${deviceSN}`);
 
     const { error: updateErr } = await supabase
@@ -5927,7 +5879,7 @@ async function validateSuspension(
  * Response also includes `today` (Sri Lankan date) for "active" checks.
  */
 app.get("/api/suspensions", async (req: Request, res: Response) => {
-    let query = supabase
+    let query = cachedDb
         .from("prefect_suspensions")
         .select("*")
         .order("start_date", { ascending: false });
@@ -6178,7 +6130,7 @@ app.delete("/api/suspensions/:id", async (req: Request, res: Response) => {
  * Queue an arbitrary command to the first connected device.
  * For debugging different command formats.
  */
-app.post("/api/debug/command", (req: Request, res: Response) => {
+app.post("/api/debug/command", async (req: Request, res: Response) => {
     const command = String(req.body?.command || "").trim();
 
     if (!command) {
@@ -6186,7 +6138,7 @@ app.post("/api/debug/command", (req: Request, res: Response) => {
         return;
     }
 
-    const deviceList = Array.from(devices.values());
+    const deviceList = await listDevices();
 
     if (deviceList.length === 0) {
         res.status(503).json({ error: "No device connected" });
@@ -6194,7 +6146,7 @@ app.post("/api/debug/command", (req: Request, res: Response) => {
     }
 
     const deviceSN = deviceList[0].serialNumber;
-    queueCommand(deviceSN, command);
+    await queueCommands(deviceSN, [command]);
 
     res.json({ success: true, deviceSN, command });
 });
@@ -6218,27 +6170,19 @@ function getSriLankanTimeString(offsetMs = 0): string {
     return slDate.toISOString().replace("T", " ").substring(0, 19);
 }
 
-async function loadSmsIdCounter() {
-    const { data, error } = await supabase
+/**
+ * Next short-message (SMS) id. The PUSH SDK uses UID as the *message* id, not
+ * a user id. Read fresh each time so no instance reuses an id the device holds.
+ */
+async function nextSmsUid(): Promise<number> {
+    const { data, error: readError } = await supabase
         .from("settings")
         .select("value")
         .eq("key", SMS_UID_SETTINGS_KEY)
         .maybeSingle();
+    if (readError) throw new Error(`Failed to load SMS UID counter: ${readError.message}`);
 
-    if (error) {
-        console.error("Failed to load SMS UID counter:", error.message);
-        return;
-    }
-    const parsed = Number(data?.value);
-    if (Number.isFinite(parsed) && parsed >= 0) {
-        smsIdCounter = Math.floor(parsed);
-        console.log(`Loaded SMS UID counter: ${smsIdCounter}`);
-    }
-}
-
-async function nextSmsUid(): Promise<number> {
-    smsIdCounter += 1;
-    const uid = smsIdCounter;
+    const uid = Math.max(0, Math.floor(Number(data?.value) || 0)) + 1;
     const { error } = await supabase.from("settings").upsert({
         key: SMS_UID_SETTINGS_KEY,
         value: String(uid),
@@ -6281,7 +6225,7 @@ async function waitForCommandAcks(
     const deadline = Date.now() + timeoutMs;
 
     while (remaining.size > 0 && Date.now() < deadline) {
-        for (const result of deviceCommandResults) {
+        for (const result of await recentResults()) {
             if (!remaining.has(result.id)) continue;
             remaining.delete(result.id);
             found.push({
@@ -6293,7 +6237,7 @@ async function waitForCommandAcks(
             });
         }
         if (remaining.size === 0) break;
-        await sleep(400);
+        await sleep(1000);
     }
 
     return found;
@@ -6333,8 +6277,6 @@ function attlogStampSettingsKey(sn: string): string {
 
 async function getAttlogStamp(sn: string): Promise<string> {
     if (!sn) return "0";
-    const cached = deviceAttlogStamps.get(sn);
-    if (cached != null) return cached;
 
     const { data, error } = await supabase
         .from("settings")
@@ -6346,18 +6288,14 @@ async function getAttlogStamp(sn: string): Promise<string> {
         console.error("Failed to load ATTLOG stamp:", error.message);
     }
 
-    const stamp = data?.value != null && String(data.value).trim() !== ""
+    return data?.value != null && String(data.value).trim() !== ""
         ? String(data.value).trim()
         : "0";
-    deviceAttlogStamps.set(sn, stamp);
-    return stamp;
 }
 
 async function setAttlogStamp(sn: string, stamp: string): Promise<void> {
     const normalized = String(stamp || "").trim();
     if (!sn || !normalized) return;
-
-    deviceAttlogStamps.set(sn, normalized);
 
     const { error } = await supabase.from("settings").upsert({
         key: attlogStampSettingsKey(sn),
@@ -6381,8 +6319,8 @@ function isMissingRelation(message: string): boolean {
     return /schema cache|does not exist|Could not find the table/i.test(message);
 }
 
-async function loadSpecialEventWindows(): Promise<SpecialEventWindow[]> {
-    const { data, error } = await supabase
+async function loadSpecialEventWindows(db = supabase): Promise<SpecialEventWindow[]> {
+    const { data, error } = await db
         .from("special_events")
         .select("id, name, start_at, end_at");
     if (error) {
@@ -6483,7 +6421,7 @@ app.post("/api/sms", async (req: Request, res: Response) => {
     const requestedSN = req.body?.deviceSN
         ? String(req.body.deviceSN).trim()
         : "";
-    const deviceList = Array.from(devices.values()).filter((d) =>
+    const deviceList = (await listDevices()).filter((d) =>
         requestedSN ? d.serialNumber === requestedSN : true
     );
 
@@ -6537,9 +6475,7 @@ app.post("/api/sms", async (req: Request, res: Response) => {
     const deviceSNs: string[] = [];
     for (const device of deviceList) {
         deviceSNs.push(device.serialNumber);
-        for (const cmd of commands) {
-            commandIds.push(queueCommand(device.serialNumber, cmd));
-        }
+        commandIds.push(...(await queueCommands(device.serialNumber, commands)));
     }
 
     const target =
@@ -6641,8 +6577,8 @@ app.post("/api/sms", async (req: Request, res: Response) => {
  *
  * Returns devices that have contacted this server.
  */
-app.get("/api/devices", (_req: Request, res: Response) => {
-    const allDevices = Array.from(devices.values());
+app.get("/api/devices", async (_req: Request, res: Response) => {
+    const allDevices = await listDevices();
 
     res.json({
         count: allDevices.length,
@@ -6678,7 +6614,7 @@ app.get("/api/devices/export-users", async (req: Request, res: Response) => {
         ? Math.min(Math.max(timeoutRaw, 5_000), 45_000)
         : 20_000;
 
-    const deviceList = Array.from(devices.values());
+    const deviceList = await listDevices();
     if (deviceList.length === 0) {
         res.status(503).json({ error: "No device connected" });
         return;
@@ -6693,17 +6629,15 @@ app.get("/api/devices/export-users", async (req: Request, res: Response) => {
     }
     const deviceSN = device.serialNumber;
 
-    if (userExportInProgress.has(deviceSN)) {
+    if (!(await beginUserExport(deviceSN))) {
         res.status(409).json({
             error: "A user export is already in progress for this device",
         });
         return;
     }
 
-    userExportInProgress.add(deviceSN);
     try {
-        const startIndex = deviceUserUploads.length;
-        const commandId = queueCommand(deviceSN, "DATA QUERY USERINFO");
+        const [commandId] = await queueCommands(deviceSN, ["DATA QUERY USERINFO"]);
         const deadline = Date.now() + timeoutMs;
         let ack: { returnCode: string } | null = null;
         let ackAt = 0;
@@ -6712,7 +6646,7 @@ app.get("/api/devices/export-users", async (req: Request, res: Response) => {
 
         while (Date.now() < deadline) {
             if (!ack) {
-                const result = deviceCommandResults.find(
+                const result = (await recentResults()).find(
                     (r) => r.id === String(commandId) && r.deviceSN === deviceSN
                 );
                 if (result) {
@@ -6721,34 +6655,30 @@ app.get("/api/devices/export-users", async (req: Request, res: Response) => {
                 }
             }
 
-            const uploads = deviceUserUploads
-                .slice(startIndex)
-                .filter((entry) => entry.deviceSN === deviceSN);
-            if (uploads.length !== lastCount) {
-                lastCount = uploads.length;
+            const uploadCount = await countUploads(deviceSN);
+            if (uploadCount !== lastCount) {
+                lastCount = uploadCount;
                 lastChangeAt = Date.now();
             }
 
             if (ack) {
-                if (ack.returnCode !== "0" && uploads.length === 0 && Date.now() - ackAt >= 800) {
+                if (ack.returnCode !== "0" && uploadCount === 0 && Date.now() - ackAt >= 800) {
                     break;
                 }
-                if (uploads.length > 0 && Date.now() - lastChangeAt >= 1500) {
+                if (uploadCount > 0 && Date.now() - lastChangeAt >= 1500) {
                     break;
                 }
-                if (uploads.length === 0 && Date.now() - ackAt >= 3000) {
+                if (uploadCount === 0 && Date.now() - ackAt >= 3000) {
                     break;
                 }
-            } else if (uploads.length > 0 && Date.now() - lastChangeAt >= 1500) {
+            } else if (uploadCount > 0 && Date.now() - lastChangeAt >= 1500) {
                 break;
             }
 
-            await sleep(200);
+            await sleep(1000);
         }
 
-        const uploads = deviceUserUploads
-            .slice(startIndex)
-            .filter((entry) => entry.deviceSN === deviceSN);
+        const uploads = await getUploads(deviceSN);
 
         if (ack && ack.returnCode !== "0" && uploads.length === 0) {
             res.status(502).json({
@@ -6764,11 +6694,11 @@ app.get("/api/devices/export-users", async (req: Request, res: Response) => {
             return;
         }
 
-        const byPin = new Map<string, ZKUser>();
-        for (const entry of uploads) {
-            const pin = String(entry.user.PIN || "").trim();
+        const byPin = new Map<string, DeviceUser>();
+        for (const user of uploads) {
+            const pin = String(user.PIN || "").trim();
             if (!pin) continue;
-            byPin.set(pin, entry.user);
+            byPin.set(pin, user);
         }
 
         const sorted = Array.from(byPin.values()).sort((a, b) => {
@@ -6794,7 +6724,7 @@ app.get("/api/devices/export-users", async (req: Request, res: Response) => {
         res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
         res.send("\uFEFF" + csvLines.join("\r\n") + "\r\n");
     } finally {
-        userExportInProgress.delete(deviceSN);
+        await endUserExport(deviceSN);
     }
 });
 
@@ -6806,28 +6736,17 @@ app.get("/api/devices/export-users", async (req: Request, res: Response) => {
  * sitting in memory, etc.). Optional body: { deviceSN?: string } to clear
  * only one device; omit to clear all queues.
  *
- * Note: persisted pending fingerprint deletes (settings.pending_device_deletes)
- * are not cleared — those are re-queued on the next poll so offline deletes
- * are not lost.
+ * Note: pending fingerprint deletes (settings pending_device_delete:*) are
+ * not lost — they are put back in the queue straight away.
  */
-app.post("/api/devices/clear-command-queue", (req: Request, res: Response) => {
+app.post("/api/devices/clear-command-queue", async (req: Request, res: Response) => {
     const sn = req.body?.deviceSN ? String(req.body.deviceSN).trim() : "";
 
-    let cleared = 0;
-    const devicesCleared: string[] = [];
-
-    if (sn) {
-        const queue = commandQueues.get(sn);
-        cleared = queue?.length ?? 0;
-        commandQueues.delete(sn);
-        devicesCleared.push(sn);
-    } else {
-        for (const [deviceSN, queue] of commandQueues.entries()) {
-            cleared += queue.length;
-            devicesCleared.push(deviceSN);
-        }
-        commandQueues.clear();
-    }
+    const clearedByDevice = await clearQueues(sn || undefined);
+    const devicesCleared = [...clearedByDevice.keys()];
+    const cleared = [...clearedByDevice.values()].reduce((sum, n) => sum + n, 0);
+    // Fingerprint deletes must still happen, so put those back.
+    for (const deviceSN of devicesCleared) await flushPendingDeviceDeletes(deviceSN, true);
 
     console.log("\n----------------------------------------");
     console.log("CLEAR COMMAND QUEUE");
@@ -6887,7 +6806,4 @@ app.listen(PORT, "0.0.0.0", () => {
     console.log("========================================");
     console.log(`Listening on: 0.0.0.0:${PORT}`);
     console.log("");
-
-    void loadPendingDeviceDeletes();
-    void loadSmsIdCounter();
 });
