@@ -2,6 +2,7 @@
   "compilerOptions": {
     "outDir": "./build",
     "rootDir": "./",
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "types": ["node"]
   }
 }
